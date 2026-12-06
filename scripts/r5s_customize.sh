@@ -20,33 +20,8 @@ pre_feeds() {
 post_feeds() {
     sed -i 's/192.168.1.1/192.168.3.3/g' package/base-files/files/bin/config_generate
 
-    PROFILE_FILE="package/base-files/files/etc/profile"
-    if [ -f "$PROFILE_FILE" ] && ! grep -q 'PATH="\$PATH:\."' "$PROFILE_FILE"; then
-        sed -i '/^export PATH=/a export PATH="$PATH:."' "$PROFILE_FILE"
-        echo "profile: PATH appended with ."
-    fi
-
-    BUSYBOX_DEFAULTS="package/utils/busybox/Config-defaults.in"
-    if [ -f "$BUSYBOX_DEFAULTS" ] && grep -q '^config BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET$' "$BUSYBOX_DEFAULTS"; then
-        python3 - << 'PYEOF'
-import re
-p = "package/utils/busybox/Config-defaults.in"
-with open(p) as f:
-    c = f.read()
-pat = re.compile(
-    r'(config\s+BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET\s*\n'
-    r'\s+bool\s*\n'
-    r'\s+default\s+)n(\s*\n)'
-)
-c2, n = pat.subn(r'\1y\2', c)
-if n == 0:
-    print("busybox banner: already patched or pattern miss")
-else:
-    with open(p, "w") as f:
-        f.write(c2)
-    print(f"busybox banner: patched {n}")
-PYEOF
-    fi
+    sed -i '/OpenWrt recently switched to the "apk" package manager/,/opkg-to-apk-cheatsheet/d' \
+        package/base-files/files/etc/profile 2>/dev/null || true
 
     KERNEL_VERSION=$(grep '^KERNEL_PATCHVER' target/linux/rockchip/Makefile | cut -d= -f2 | tr -d ' ')
     [ -z "$KERNEL_VERSION" ] && KERNEL_VERSION="6.12"
