@@ -8,6 +8,91 @@ AMLOGIC_REPO="https://github.com/ophub/luci-app-amlogic.git"
 
 CACHE_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY:-local/unknown}" | tr '[:upper:]' '[:lower:]')/r5s-base-cache:openwrt-25.12"
 
+# ============ 新增：风扇 DTS 注入函数 ============
+# 参数 $1：DTS 路径（build_dir 中可能是软链接，会追踪到真实文件）
+# 幂等：已有 R5S_FAN_V2 标记则跳过
+inject_fan_dts() {
+    local f="$1"
+    [ -e "$f" ] || return 0
+
+    local real
+    real=$(readlink -f "$f" 2>/dev/null || echo "$f")
+    [ -f "$real" ] || return 0
+
+    if grep -q "// ===== R5S_FAN_V2 =====" "$real" 2>/dev/null; then
+        echo "  [skip] 已含 v2 风扇节点: $real"
+        return 0
+    fi
+
+    # 清理旧版本残留：R5S_FAN_V2 区块（含 sourced 变体）
+    awk '
+        /^\/\/ ===== R5S_FAN_V2/ { skip=1; next }
+        /^\/\/ ===== END R5S_FAN_V2 =====/ { skip=0; next }
+        !skip { print }
+    ' "$real" > "$real.tmp" && mv "$real.tmp" "$real"
+
+    # 清理更早版本的 &pwm11 / &pwm4 注入（旧脚本使用 pwm11 或 pwm4）
+    awk '
+        /^&pwm11 \{/ { in_old=1; next }
+        /^&pwm4 \{/  { in_old=1; next }
+        in_old && /^\};$/ { in_old=0; next }
+        in_old { next }
+        { print }
+    ' "$real" > "$real.tmp" && mv "$real.tmp" "$real"
+
+    # 注入 v2 节点
+    cat >> "$real" << 'DTS_EOF'
+
+// ===== R5S_FAN_V2 =====
+&pwm0 {
+    status = "okay";
+    pinctrl-names = "default";
+    pinctrl-0 = <&pwm0m0_pins>;
+};
+
+/ {
+    fan: pwm-fan {
+        compatible = "pwm-fan";
+        cooling-levels = <0 18 102 170 255>;
+        /* R5S 原理图：风扇接系统 5V。如该标签不存在，可整行删除。 */
+        fan-supply = <&vcc5v0_sys>;
+        pwms = <&pwm0 0 50000 0>;
+        #cooling-cells = <2>;
+        status = "okay";
+    };
+};
+
+&cpu_thermal {
+    trips {
+        cpu_warm: cpu_warm {
+            temperature = <45000>;
+            hysteresis = <2000>;
+            type = "active";
+        };
+        cpu_hot: cpu_hot {
+            temperature = <50000>;
+            hysteresis = <2000>;
+            type = "active";
+        };
+    };
+    cooling-maps {
+        map_warm {
+            trip = <&cpu_warm>;
+            cooling-device = <&fan 1 1>;
+        };
+        map_hot {
+            trip = <&cpu_hot>;
+            cooling-device = <&fan 2 4>;
+        };
+    };
+};
+// ===== END R5S_FAN_V2 =====
+DTS_EOF
+    echo "  [inject] 已注入 v2 风扇节点: $real"
+}
+# ============ 新增结束 ============
+
+
 pre_feeds() {
     [ ! -f feeds.conf ] && cp feeds.conf.default feeds.conf
     sed -i '/^#/d' feeds.conf
@@ -15,10 +100,33 @@ pre_feeds() {
            -e 's|git.openwrt.org/project|github.com/openwrt|g' feeds.conf
     grep -q "src-git clashoo" feeds.conf || echo "$CLASHOO_FEED" >> feeds.conf
     cat feeds.conf
+
+    # ============ 新增：pre 阶段向源码树 DTS 注入风扇节点 ============
+    # 目的：让源码树中的 rk3568-nanopi-r5s.dts 在 kernel prepare 之前就含风扇节点，
+    #      避免 build_dir 副本生成后又被缓存恢复覆盖导致补丁丢失。
+    echo ""
+    echo "===== pre 阶段注入 r5s 风扇 DTS 到源码树 ====="
+    local found=0
+    for cand in \
+        target/linux/rockchip/dts/rk3568-nanopi-r5s.dts \
+        target/linux/rockchip/files/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts \
+        target/linux/rockchip/files-*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts; do
+        if [ -f "$cand" ]; then
+            inject_fan_dts "$cand"
+            found=1
+        fi
+    done
+    if [ $found -eq 0 ]; then
+        echo "::warning::源码树中未找到 rk3568-nanopi-r5s.dts（pre_build 阶段会重试）"
+    fi
+    # ============ 新增结束 ============
 }
 
 post_feeds() {
     sed -i 's/192.168.1.1/192.168.3.3/g' package/base-files/files/bin/config_generate
+
+    sed -i '/OpenWrt recently switched to the "apk" package manager/,/^EOF$/d' \
+        package/base-files/files/etc/profile 2>/dev/null || true
 
     PROFILE_FILE="package/base-files/files/etc/profile"
     if [ -f "$PROFILE_FILE" ] && ! grep -q 'PATH="\$PATH:\."' "$PROFILE_FILE"; then
@@ -53,6 +161,7 @@ PYEOF
     KERNEL_CONFIG_FILE="target/linux/rockchip/config-${KERNEL_VERSION}"
     touch "$KERNEL_CONFIG_FILE"
 
+    # 注意：这里确保 PWM 控制器和 pwm-fan 驱动都进入内核
     for opt in INET_DIAG INET_TCP_DIAG INET_UDP_DIAG INET_RAW_DIAG \
                NF_IP_VS NETFILTER_XT_MATCH_PHYSDEV NF_NAT \
                CGROUP_SCHED CGROUP_BPF CGROUP_PIDS CGROUP_RDMA CGROUP_NET_CLASSID \
@@ -95,8 +204,8 @@ PYEOF
     rm -rf package/custom/luci-app-amlogic/.git
 
     mkdir -p files/sbin files/usr/bin files/etc/init.d files/etc/rc.d \
-             files/etc/uci-defaults files/etc/docker files/etc/sysctl.d \
-             files/etc/hotplug.d/net files/etc/profile.d
+        files/etc/uci-defaults files/etc/docker files/etc/sysctl.d \
+        files/etc/hotplug.d/net files/etc/profile.d
 
     cat > files/sbin/mountpoint << 'MP_EOF'
 #!/bin/sh
@@ -159,7 +268,7 @@ REAL=$(readlink -f "$ROOT_DEV" 2>/dev/null)
 [ -b "$REAL" ] && ROOT_DEV="$REAL"
 
 case "$ROOT_DEV" in
-    /dev/mmcblk*p*)     DISK="/dev/$(basename "$ROOT_DEV" | sed 's/p[0-9]*$//')"; P="p" ;;
+    /dev/mmcblk*p*) DISK="/dev/$(basename "$ROOT_DEV" | sed 's/p[0-9]*$//')"; P="p" ;;
     /dev/sd[a-z][0-9]*) DISK="/dev/$(basename "$ROOT_DEV" | sed 's/[0-9]*$//')"; P="" ;;
     *) echo "no disk"; exit 0 ;;
 esac
@@ -366,7 +475,7 @@ add_led() {
     uci set "system.led_${name}.mode=link"
 }
 
-add_led wan  "green:wan"   eth0
+add_led wan "green:wan" eth0
 add_led lan1 "green:lan-1" eth1
 add_led lan2 "green:lan-2" eth2
 
@@ -429,9 +538,7 @@ TEMP="-"
 for z in /sys/class/thermal/thermal_zone*/temp; do
     [ -r "$z" ] || continue
     T=$(cat "$z" 2>/dev/null)
-    case "$T" in
-        ''|*[!0-9-]*) continue ;;
-    esac
+    case "$T" in ''|*[!0-9-]*) continue ;; esac
     if [ "$T" -gt 0 ]; then
         TEMP="$((T/1000)).$(( (T%1000)/100 ))°C"
         break
@@ -441,9 +548,7 @@ if [ "$TEMP" = "-" ]; then
     for h in /sys/class/hwmon/hwmon*/temp1_input; do
         [ -r "$h" ] || continue
         T=$(cat "$h" 2>/dev/null)
-        case "$T" in
-            ''|*[!0-9-]*) continue ;;
-        esac
+        case "$T" in ''|*[!0-9-]*) continue ;; esac
         if [ "$T" -gt 0 ]; then
             TEMP="$((T/1000)).$(( (T%1000)/100 ))°C"
             break
@@ -465,20 +570,20 @@ SEP_LEN=49
 SEP=$(printf '%.0s─' $(seq 1 $SEP_LEN))
 
 printf "\n"
-printf "  ${C}NanoPi R5S${R}  ${D}·${R}  ${V}${HOST}${R}\n"
+printf " ${C}NanoPi R5S${R} ${D}·${R} ${V}${HOST}${R}\n"
 printf "${D}%s${R}\n" "$SEP"
-printf "  ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
-    "OS"     "OpenWrt ${OS_VER}" "Kernel" "${KVER}"
-printf "  ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
-    "LAN"    "${LAN_IP}" "Uptime" "${UPTIME}"
-printf "  ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
+printf " ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
+    "OS" "OpenWrt ${OS_VER}" "Kernel" "${KVER}"
+printf " ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
+    "LAN" "${LAN_IP}" "Uptime" "${UPTIME}"
+printf " ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
     "Docker" "${DOCKER_PATH}" "CPU" "${TEMP}"
 printf "${D}%s${R}\n" "$SEP"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "apk add <pkg>"               "安装软件包"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "apk del <pkg>"               "卸载软件包"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "apk update && apk upgrade"   "更新全部软件包"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "/etc/init.d/dockerd restart" "重启 Docker 服务"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "df -h ${DOCKER_PATH}"        "查看磁盘占用"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "apk add <pkg>" "安装软件包"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "apk del <pkg>" "卸载软件包"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "apk update && apk upgrade" "更新全部软件包"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "/etc/init.d/dockerd restart" "重启 Docker 服务"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "df -h ${DOCKER_PATH}" "查看磁盘占用"
 printf "\n"
 WELCOME_EOF
     chmod +x files/etc/profile.d/99-r5s-welcome.sh
@@ -486,85 +591,48 @@ WELCOME_EOF
     : > package/base-files/files/etc/banner
 }
 
+
+# ============ 已修改：pre_build 负责所有 DTS 注入与强制重编准备 ============
 pre_build() {
-    make target/linux/prepare V=s > /dev/null 2>&1 || true
+    echo "===== 风扇 DTS 注入与强制重编准备 ====="
 
-    local DTS=""
-    DTS=$(find build_dir -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && DTS=$(find . -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && { echo "r5s dts not found, skip"; return 0; }
+    # 1. 源码树 DTS 注入（与 pre 阶段重复，幂等；防止 pre 阶段出错后未补上）
+    local found_src=0
+    for cand in \
+        target/linux/rockchip/dts/rk3568-nanopi-r5s.dts \
+        target/linux/rockchip/files/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts \
+        target/linux/rockchip/files-*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts; do
+        [ -f "$cand" ] && { inject_fan_dts "$cand"; found_src=1; }
+    done
+    [ $found_src -eq 0 ] && echo "::warning::源码树中未找到 rk3568-nanopi-r5s.dts"
 
-    echo "DTS: $DTS"
-
-    if grep -q "R5S_FAN_V2" "$DTS"; then
-        echo "dts already patched (v2)"; return 0
-    fi
-
-    if [ -f "${DTS}.clean" ]; then
-        echo "restore DTS from .clean"
-        cp "${DTS}.clean" "$DTS"
-    elif ! grep -qE "pwm11m0_pins|pwm4_fan_pins|pwm-fan" "$DTS"; then
-        echo "backup clean DTS to .clean"
-        cp "$DTS" "${DTS}.clean"
+    # 2. build_dir 副本注入（target cache 恢复后可能出现独立的普通文件副本）
+    local bdts
+    bdts=$(find build_dir -path "*arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
+    if [ -n "$bdts" ]; then
+        inject_fan_dts "$bdts"
+        local real
+        real=$(readlink -f "$bdts" 2>/dev/null || echo "$bdts")
+        touch "$real"
+        echo "  build_dir DTS: $bdts -> $real"
     else
-        echo "strip old pwm-fan injection"
-        awk '
-            /^&pwm11 \{/ { in_old=1; next }
-            /^&pwm4 \{/  { in_old=1; next }
-            in_old && /^\};$/ { in_old=0; next }
-            in_old { next }
-            { print }
-        ' "$DTS" > "$DTS.tmp" && mv "$DTS.tmp" "$DTS"
+        echo "  build_dir DTS: 未生成（首次编译由源码树生成，正常）"
     fi
 
-    cat >> "$DTS" << 'DTS_EOF'
+    # 3. 删除旧 DTB，强制 dtc 重新编译
+    find build_dir -path "*arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s*.dtb" -delete 2>/dev/null || true
 
-// ===== R5S_FAN_V2 =====
-&pwm0 {
-    status = "okay";
-    pinctrl-names = "default";
-    pinctrl-0 = <&pwm0m0_pins>;
-};
+    # 4. 删除 bin 旧产物，避免缓存命中后旧镜像被复用
+    rm -f bin/targets/rockchip/armv8/*nanopi-r5s* 2>/dev/null || true
+    rm -f bin/targets/rockchip/armv8/*.dtb 2>/dev/null || true
 
-/ {
-    fan: pwm-fan {
-        compatible = "pwm-fan";
-        cooling-levels = <0 18 102 170 255>;
-        fan-supply = <&vcc5v0_sys>;
-        pwms = <&pwm0 0 50000 0>;
-        #cooling-cells = <2>;
-        status = "okay";
-    };
-};
+    # 5. 删除 .prepared 标记，强制内核重新预处理 DTS（注意：原逻辑是 touch，会导致跳过重做）
+    find build_dir -maxdepth 6 -name ".prepared" -type f -delete 2>/dev/null || true
 
-&cpu_thermal {
-    trips {
-        cpu_warm: cpu_warm {
-            temperature = <45000>;
-            hysteresis = <2000>;
-            type = "active";
-        };
-        cpu_hot: cpu_hot {
-            temperature = <50000>;
-            hysteresis = <2000>;
-            type = "active";
-        };
-    };
-    cooling-maps {
-        map_warm {
-            trip = <&cpu_warm>;
-            cooling-device = <&fan 1 1>;
-        };
-        map_hot {
-            trip = <&cpu_hot>;
-            cooling-device = <&fan 2 4>;
-        };
-    };
-};
-// ===== END R5S_FAN_V2 =====
-DTS_EOF
-    echo "pwm-fan v2 injected: pwm0 (GPIO0_B7), 50000ns, 5-level"
+    echo "===== pre_build 完成 ====="
 }
+# ============ 修改结束 ============
+
 
 cache_restore() {
     if docker pull "$CACHE_IMAGE" 2>/dev/null; then
@@ -628,10 +696,10 @@ config_stage() {
     done
 
     ENABLE_PKGS="
-    bc vsftpd sudo unzip file procd logrotate coreutils-stat wireguard-tools python3-light wget-ssl
-    bash perl parted curl dosfstools e2fsprogs resize2fs lsblk block-mount blkid
-    python3-requests python3-paramiko python3-pytz python3-dateutil python3-bs4
-    coreutils-timeout coreutils-date
+        bc vsftpd sudo unzip file procd logrotate coreutils-stat wireguard-tools python3-light wget-ssl
+        bash perl parted curl dosfstools e2fsprogs resize2fs lsblk block-mount blkid
+        python3-requests python3-paramiko python3-pytz python3-dateutil python3-bs4
+        coreutils-timeout coreutils-date
     "
     for pkg in $ENABLE_PKGS; do
         sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
@@ -663,7 +731,7 @@ config_stage() {
     for pkg in iptables-zz-legacy ip6tables-zz-legacy iptables-legacy; do
         sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/# CONFIG_PACKAGE_${pkg} is not set/" .config
         grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
-          echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+            echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
     done
 
     sed -i "/^# CONFIG_PACKAGE_luci-app-weechat is not set/d" .config
@@ -677,7 +745,7 @@ config_stage() {
     for pkg in kmod-r8169 kmod-r8169-any kmod-r8169-rss; do
         sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/# CONFIG_PACKAGE_${pkg} is not set/" .config
         grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
-          echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+            echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
     done
 
     sed -i "/^# CONFIG_BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET is not set/d" .config
@@ -708,11 +776,11 @@ config_stage() {
 }
 
 case "$STAGE" in
-    pre)        pre_feeds ;;
-    post)       post_feeds ;;
-    config)     config_stage ;;
-    pre_build)  pre_build ;;
-    cache_restore)  cache_restore ;;
-    cache_save)     cache_save ;;
-    *)          echo "Usage: $0 {pre|post|config|pre_build|cache_restore|cache_save}"; exit 1 ;;
+    pre) pre_feeds ;;
+    post) post_feeds ;;
+    config) config_stage ;;
+    pre_build) pre_build ;;
+    cache_restore) cache_restore ;;
+    cache_save) cache_save ;;
+    *) echo "Usage: $0 {pre|post|config|pre_build|cache_restore|cache_save}"; exit 1 ;;
 esac
