@@ -484,12 +484,14 @@ WELCOME_EOF
 }
 
 pre_build() {
-    make target/linux/prepare V=s > /dev/null 2>&1 || true
+    make target/linux/prepare V=s > /tmp/kernel_prepare.log 2>&1 || true
 
     local DTS=""
-    DTS=$(find build_dir -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && DTS=$(find . -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && { echo "r5s dts not found, skip"; return 0; }
+    DTS=$(find build_dir/target-* -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
+    [ -z "$DTS" ] && DTS=$(find build_dir -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" -not -path "*/toolchain-*" 2>/dev/null | head -1)
+    [ -z "$DTS" ] && DTS=$(find . -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" -not -path "./build_dir/*" 2>/dev/null | head -1)
+    [ -z "$DTS" ] && { echo "::error::r5s dts not found"; find build_dir -name "rk3568-nanopi-r5s.dts" 2>/dev/null || true; exit 1; }
+    echo "$DTS" | grep -q "toolchain-" && { echo "::error::DTS hit toolchain copy: $DTS"; find build_dir -name "rk3568-nanopi-r5s.dts" 2>/dev/null || true; exit 1; }
 
     echo "DTS: $DTS"
 
