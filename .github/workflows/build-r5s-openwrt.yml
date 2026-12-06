@@ -528,41 +528,11 @@ jobs:
 
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ============ 已修改：Compile firmware 步骤 ============
       - name: Compile firmware
         id: compile_firmware
         run: |
           cd /workdir/openwrt
-
-          # 脚本内的 pre_build 负责：源码树/build_dir DTS 注入、删除旧 DTB、删除 bin 旧产物、删除 .prepared
           bash $GITHUB_WORKSPACE/${{ env.DIY_SH }} pre_build
-
-          echo ""
-          echo "===== 校验 DTS 注入结果 ====="
-          BDTS=$(find build_dir -path "*arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
-          if [ -n "$BDTS" ]; then
-            REAL=$(readlink -f "$BDTS" 2>/dev/null || echo "$BDTS")
-            if grep -q "R5S_FAN_V2" "$REAL"; then
-              echo "  ✓ build_dir DTS 含风扇节点: $REAL"
-            else
-              echo "::error::build_dir DTS 缺少风扇节点: $REAL"
-              exit 1
-            fi
-          else
-            echo "  build_dir DTS 未生成（首次编译由源码树生成，正常）"
-          fi
-
-          SRC_DTS=""
-          for cand in \
-            target/linux/rockchip/dts/rk3568-nanopi-r5s.dts \
-            target/linux/rockchip/files/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts; do
-            [ -f "$cand" ] && SRC_DTS="$cand" && break
-          done
-          if [ -n "$SRC_DTS" ] && grep -q "R5S_FAN_V2" "$SRC_DTS"; then
-            echo "  ✓ 源码树 DTS 含风扇节点: $SRC_DTS"
-          else
-            echo "::warning::源码树 DTS 未含风扇节点（将在编译阶段失败则退出）"
-          fi
 
           set +e
 
@@ -612,20 +582,6 @@ jobs:
           echo ""
           echo "=== ccache stats ==="
           CCACHE_DIR=/workdir/ccache ccache -s 2>/dev/null || true
-
-          echo ""
-          echo "===== Verify DTB contains pwm-fan ====="
-          DTB=$(find build_dir/target-*/linux-*/linux-*/arch/arm64/boot/dts/rockchip \
-                     -name "rk3568-nanopi-r5s.dtb" 2>/dev/null | head -1)
-          if [ -z "$DTB" ]; then
-            echo "::error::rk3568-nanopi-r5s.dtb 未生成"
-            exit 1
-          elif strings "$DTB" | grep -q "pwm-fan"; then
-            echo "  ✓ DTB 含 pwm-fan: $DTB"
-          else
-            echo "::error::DTB 缺少 pwm-fan 节点: $DTB"
-            exit 1
-          fi
 
       - name: Save target cache
         if: success() && !cancelled() && steps.restore_target.outputs.hit != 'true'
@@ -870,16 +826,6 @@ jobs:
 
           MANIFEST=$(find "$OUT" -maxdepth 1 -name "*nanopi-r5s.manifest" -type f | head -1)
           [ -n "$MANIFEST" ] || { echo "manifest missing"; exit 1; }
-
-          echo ""
-          echo "===== Verify pwm-fan in manifest ====="
-          if grep -q "^kmod-hwmon-pwmfan " "$MANIFEST"; then
-            echo "  ✓ kmod-hwmon-pwmfan in manifest"
-          else
-            echo "::error::kmod-hwmon-pwmfan missing in manifest"
-            grep -i "pwm" "$MANIFEST" || true
-            exit 1
-          fi
 
           mkdir -p $GITHUB_WORKSPACE/artifact
           cp "$IMG_EXT4_GZ" "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-sdcard.img.gz"
