@@ -253,27 +253,39 @@ net.netfilter.nf_conntrack_helper=1
 net.core.default_qdisc = fq_codel
 EOF
 
+    # ============================================================
+    # 默认启动配置（uci-defaults）：加日志 + 依赖检查 + 容错
+    # ============================================================
     cat > files/etc/uci-defaults/99-custom << 'EOF'
 #!/bin/sh
+# 不设置 set -e：可选步骤失败不应导致整个脚本残留
+LOG="/tmp/99-custom.log"
+exec >>"$LOG" 2>&1
+log() { echo "$(date +%T) [99-custom] $*"; }
+log "start"
 
+# ---------- network ----------
+log "network"
+uci set network.lan.ipaddr='192.168.3.3/24'
+uci set network.lan.gateway='192.168.3.1'
+uci set network.lan.dns='192.168.3.1'
+uci -q delete network.lan.netmask
+uci set network.lan.delegate='0'
+uci set network.wan.peerdns='1'
+uci -q delete network.wan.clientid
 if ! uci show network 2>/dev/null | grep -qE "\.name=['\"]?docker0['\"]?"; then
     uci add network device >/dev/null
     uci set network.@device[-1].type='bridge'
     uci set network.@device[-1].name='docker0'
 fi
+uci commit network && log "network ok" || log "network commit FAILED"
 
-uci set network.lan.ipaddr='192.168.3.3/24'
-uci set network.lan.gateway='192.168.3.1'
-uci set network.lan.dns='192.168.3.1'
-uci delete network.lan.netmask 2>/dev/null
-uci set network.lan.delegate='0'
-uci set network.wan.clientid=''
-uci set network.wan.peerdns='1'
-uci commit network
-
+# ---------- dhcp ----------
 uci set dhcp.lan.ignore='1'
-uci commit dhcp
+uci commit dhcp && log "dhcp ok" || log "dhcp commit FAILED"
 
+# ---------- firewall ----------
+log "firewall"
 uci set firewall.@zone[0].name='lan'
 uci set firewall.@zone[0].input='ACCEPT'
 uci set firewall.@zone[0].output='ACCEPT'
@@ -292,11 +304,9 @@ uci set firewall.docker.mtu_fix='1'
 uci set firewall.fwd_docker_wan=forwarding
 uci set firewall.fwd_docker_wan.src='docker'
 uci set firewall.fwd_docker_wan.dest='wan'
-
 uci set firewall.fwd_docker_lan=forwarding
 uci set firewall.fwd_docker_lan.src='docker'
 uci set firewall.fwd_docker_lan.dest='lan'
-
 uci set firewall.fwd_lan_docker=forwarding
 uci set firewall.fwd_lan_docker.src='lan'
 uci set firewall.fwd_lan_docker.dest='docker'
@@ -313,48 +323,62 @@ uci set firewall.dockernet.mtu_fix='1'
 uci set firewall.fwd_dockernet_wan=forwarding
 uci set firewall.fwd_dockernet_wan.src='dockernet'
 uci set firewall.fwd_dockernet_wan.dest='wan'
-
 uci set firewall.fwd_dockernet_lan=forwarding
 uci set firewall.fwd_dockernet_lan.src='dockernet'
 uci set firewall.fwd_dockernet_lan.dest='lan'
-
 uci set firewall.fwd_lan_dockernet=forwarding
 uci set firewall.fwd_lan_dockernet.src='lan'
 uci set firewall.fwd_lan_dockernet.dest='dockernet'
 
-uci commit firewall
+uci commit firewall && log "firewall ok" || log "firewall commit FAILED"
 
-uci set dockerd.globals.data_root='/opt/docker'
-uci -q delete dockerd.globals.registry_mirrors
-uci add_list dockerd.globals.registry_mirrors='https://docker.1ms.run'
-uci -q delete dockerd.globals.dns
-uci add_list dockerd.globals.dns='223.5.5.5'
-uci add_list dockerd.globals.dns='119.29.29.29'
-uci set dockerd.globals.alt_config_file='/etc/docker/daemon.json'
-uci commit dockerd
+# ---------- docker（仅在 dockerd 已安装时配置） ----------
+if [ -f /etc/config/dockerd ] || command -v dockerd >/dev/null 2>&1; then
+    log "docker"
+    uci set dockerd.globals.data_root='/opt/docker'
+    uci -q delete dockerd.globals.registry_mirrors
+    uci add_list dockerd.globals.registry_mirrors='https://docker.1ms.run'
+    uci -q delete dockerd.globals.dns
+    uci add_list dockerd.globals.dns='223.5.5.5'
+    uci add_list dockerd.globals.dns='119.29.29.29'
+    uci set dockerd.globals.alt_config_file='/etc/docker/daemon.json'
+    uci commit dockerd && log "dockerd ok" || log "dockerd commit FAILED"
+else
+    log "dockerd not installed, skip docker config"
+fi
 
-printf "tony\ntony\n" | passwd root
-uci set luci.main.mediaurlbase='/luci-static/bootstrap'
-uci delete luci.themes.Argon 2>/dev/null || true
-uci commit luci
+# ---------- root password ----------
+printf "tony\ntony\n" | passwd root && log "root password set" || log "root password FAILED"
 
-for f in /etc/apk/repositories.d/*.list; do
-    [ -f "$f" ] && sed -i '/clashoo/d; /dockerfeed/d' "$f"
-done
+# ---------- luci theme ----------
+if uci -q get luci.themes.Bootstrap >/dev/null 2>&1; then
+    uci set luci.main.mediaurlbase='/luci-static/bootstrap'
+fi
+uci -q delete luci.themes.Argon
+uci commit luci && log "luci ok" || log "luci commit FAILED"
 
+# ---------- sshd ----------
 SSHD_CONFIG="/etc/ssh/sshd_config"
 if [ -f "$SSHD_CONFIG" ] && [ -x /etc/init.d/sshd ]; then
     sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' "$SSHD_CONFIG"
-    /etc/init.d/sshd enable
-    /etc/init.d/sshd restart
+    /etc/init.d/sshd enable 2>/dev/null
+    log "sshd enabled"
 fi
 
-uci -q delete system.wan_led 2>/dev/null
-uci -q delete system.lan1_led 2>/dev/null
-uci -q delete system.lan2_led 2>/dev/null
-uci -q delete system.led_wan 2>/dev/null
-uci -q delete system.led_lan1 2>/dev/null
-uci -q delete system.led_lan2 2>/dev/null
+# ---------- 清理 clashoo/dockerfeed 仓库残留 ----------
+for f in /etc/apk/repositories.d/*.list; do
+    [ -f "$f" ] || continue
+    sed -i '/clashoo/d; /dockerfeed/d' "$f"
+done
+
+# ---------- leds ----------
+log "leds"
+uci -q delete system.wan_led
+uci -q delete system.lan1_led
+uci -q delete system.lan2_led
+uci -q delete system.led_wan
+uci -q delete system.led_lan1
+uci -q delete system.led_lan2
 
 add_led() {
     local name="$1" sysfs="$2" dev="$3"
@@ -370,10 +394,13 @@ add_led wan  "green:wan"   eth0
 add_led lan1 "green:lan-1" eth1
 add_led lan2 "green:lan-2" eth2
 
-uci commit system
-/etc/init.d/led enable
-/etc/init.d/led start 2>/dev/null || true
+uci commit system && log "leds ok" || log "leds commit FAILED"
 
+# ---------- 确保 rc.local / led 在启动时启用 ----------
+/etc/init.d/led enable 2>/dev/null
+/etc/init.d/rc.local enable 2>/dev/null
+
+log "done"
 exit 0
 EOF
     chmod +x files/etc/uci-defaults/99-custom
@@ -486,6 +513,12 @@ WELCOME_EOF
     : > package/base-files/files/etc/banner
 }
 
+# ============================================================
+# 风扇 PWM 修复版：
+# 1) 用 Python 先清理 mainline 已有 fan / &pwm0 / 相关 thermal 节点
+# 2) 再追加完整定义，避免 duplicate label 'fan'
+# 3) 删除 .built + DTB 强制重编（否则 target cache 命中时修改被忽略）
+# ============================================================
 pre_build() {
     make target/linux/prepare V=s > /dev/null 2>&1 || true
 
@@ -494,28 +527,28 @@ pre_build() {
     [ -z "$DTS" ] && DTS=$(find . -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
     [ -z "$DTS" ] && { echo "r5s dts not found, skip"; return 0; }
 
-    echo "DTS: $DTS"
+    echo "=== dts fan status before patch ==="
+    grep -nE 'pwm-fan|fan:|&pwm[0-9]|pwm11m0_pins|pwm4_fan_pins' "$DTS" \
+        || echo "  (no fan-related entries in mainline dts)"
 
-    if grep -q "R5S_FAN_V2" "$DTS"; then
-        echo "dts already patched (v2)"; return 0
-    fi
+    python3 - "$DTS" <<'PYEOF'
+import re, sys
+path = sys.argv[1]
+src = open(path).read()
 
-    if [ -f "${DTS}.clean" ]; then
-        echo "restore DTS from .clean"
-        cp "${DTS}.clean" "$DTS"
-    elif ! grep -qE "pwm11m0_pins|pwm4_fan_pins|pwm-fan" "$DTS"; then
-        echo "backup clean DTS to .clean"
-        cp "$DTS" "${DTS}.clean"
-    else
-        echo "strip old pwm-fan injection"
-        awk '
-            /^&pwm11 \{/ { in_old=1; next }
-            /^&pwm4 \{/  { in_old=1; next }
-            in_old && /^\};$/ { in_old=0; next }
-            in_old { next }
-            { print }
-        ' "$DTS" > "$DTS.tmp" && mv "$DTS.tmp" "$DTS"
-    fi
+# 删除 / { ... fan: pwm-fan { ... }; ... };
+src = re.sub(r'\n\s*fan:\s*pwm-fan\s*\{.*?\n\s*\};\s*\n', '\n', src, flags=re.S)
+# 删除 &pwm0 { ... };
+src = re.sub(r'\n&pwm0\s*\{.*?\n\};\s*\n', '\n', src, flags=re.S)
+# 删除可能重复的 thermal label
+for name in ("cpu_warm", "cpu_hot"):
+    src = re.sub(rf'\n\s*{name}:\s*{name.replace("_","-")}\s*\{{.*?\n\s*\}};\s*\n', '\n', src, flags=re.S)
+for name in ("map_warm", "map_hot"):
+    src = re.sub(rf'\n\s*{name}\s*\{{.*?\n\s*\}};\s*\n', '\n', src, flags=re.S)
+
+open(path, "w").write(src)
+print("dts cleaned")
+PYEOF
 
     cat >> "$DTS" << 'DTS_EOF'
 
@@ -564,6 +597,14 @@ pre_build() {
 // ===== END R5S_FAN_V2 =====
 DTS_EOF
     echo "pwm-fan v2 injected: pwm0 (GPIO0_B7), 50000ns, 5-level"
+
+    # 关键：让 DTB 阶段重新执行
+    for d in $(find build_dir/target-*/linux-*/linux-* -maxdepth 1 -name ".built" 2>/dev/null); do
+        rm -f "$d"
+    done
+    find build_dir/target-*/linux-*/linux-*/arch/arm64/boot/dts/rockchip \
+         -name "rk3568-nanopi-r5s.dtb" -delete 2>/dev/null || true
+    echo "forced DTB rebuild"
 }
 
 cache_restore() {
