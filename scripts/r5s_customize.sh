@@ -20,8 +20,28 @@ pre_feeds() {
 post_feeds() {
     sed -i 's/192.168.1.1/192.168.3.3/g' package/base-files/files/bin/config_generate
 
-    sed -i '/OpenWrt recently switched to the "apk" package manager/,/opkg-to-apk-cheatsheet/d' \
-        package/base-files/files/etc/profile 2>/dev/null || true
+    python3 - << 'PYS'
+import pathlib as _pl
+_p = _pl.Path('package/base-files/files/etc/profile')
+if _p.exists():
+    _s = _p.read_text()
+    _start = _s.find('OpenWrt recently switched')
+    if _start >= 0:
+        _end = _s.find('opkg-to-apk-cheatsheet', _start)
+        if _end >= 0:
+            _end += len('opkg-to-apk-cheatsheet')
+            _ls = _s.rfind('\n', 0, _start) + 1
+            _le = _s.find('\n', _end)
+            _le = len(_s) if _le < 0 else _le + 1
+            _p.write_text(_s[:_ls] + _s[_le:])
+            print('apk cheatsheet removed')
+        else:
+            print('end marker not found, skip')
+    else:
+        print('start marker not found, skip')
+else:
+    print('profile not found, skip')
+PYS
 
     KERNEL_VERSION=$(grep '^KERNEL_PATCHVER' target/linux/rockchip/Makefile | cut -d= -f2 | tr -d ' ')
     [ -z "$KERNEL_VERSION" ] && KERNEL_VERSION="6.12"
