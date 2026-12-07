@@ -124,6 +124,9 @@ PYEOF
 
  mkdir -p package/base-files/files/etc/profile.d
 
+ rm -f files/etc/profile.d/99-r5s-welcome.sh
+ rm -f files/etc/profile.d/apk-cheatsheet.sh
+
  cat > files/sbin/mountpoint << 'MP_EOF'
 #!/bin/sh
 QUIET=0; DEV=0
@@ -419,6 +422,9 @@ EOF
 
  cat > package/base-files/files/etc/profile.d/apk-cheatsheet.sh << 'WELCOME_EOF'
 #!/bin/sh
+[ -n "$_R5S_WELCOME_DONE" ] && return 0
+export _R5S_WELCOME_DONE=1
+
 case "$-" in
  *i*) ;;
  *) return 0 ;;
