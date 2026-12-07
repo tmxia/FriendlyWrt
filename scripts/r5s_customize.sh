@@ -671,6 +671,10 @@ cache_save() {
 }
 
 config_stage() {
+ sed -i "/^# CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET is not set/d" .config
+ sed -i "/^CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=/d" .config
+ echo "CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=y" >> .config
+
  for opt in CONFIG_ALL_KMODS CONFIG_ALL_NONSHARED CONFIG_DEVEL CONFIG_BUILDBOT; do
  sed -i "s/^${opt}=.*/# ${opt} is not set/" .config || true
  grep -q "^# ${opt} is not set" .config || echo "# ${opt} is not set" >> .config
