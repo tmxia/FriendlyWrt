@@ -9,103 +9,135 @@ AMLOGIC_REPO="https://github.com/ophub/luci-app-amlogic.git"
 CACHE_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY:-local/unknown}" | tr '[:upper:]' '[:lower:]')/r5s-base-cache:openwrt-25.12"
 
 pre_feeds() {
-    [ ! -f feeds.conf ] && cp feeds.conf.default feeds.conf
-    sed -i '/^#/d' feeds.conf
-    sed -i -e 's|git.openwrt.org/feed|github.com/openwrt|g' \
-           -e 's|git.openwrt.org/project|github.com/openwrt|g' feeds.conf
-    grep -q "src-git clashoo" feeds.conf || echo "$CLASHOO_FEED" >> feeds.conf
-    cat feeds.conf
+ [ ! -f feeds.conf ] && cp feeds.conf.default feeds.conf
+ sed -i '/^#/d' feeds.conf
+ sed -i -e 's|git.openwrt.org/feed|github.com/openwrt|g' \
+ -e 's|git.openwrt.org/project|github.com/openwrt|g' feeds.conf
+ grep -q "src-git clashoo" feeds.conf || echo "$CLASHOO_FEED" >> feeds.conf
+ cat feeds.conf
 }
 
 post_feeds() {
-    sed -i 's/192.168.1.1/192.168.3.3/g' package/base-files/files/bin/config_generate
+ sed -i 's/192.168.1.1/192.168.3.3/g' package/base-files/files/bin/config_generate
 
-    python3 - << 'PYS'
-import pathlib as _pl
-_p = _pl.Path('package/base-files/files/etc/profile')
-if _p.exists():
-    _s = _p.read_text()
-    _start = _s.find('OpenWrt recently switched')
-    if _start >= 0:
-        _end = _s.find('opkg-to-apk-cheatsheet', _start)
-        if _end >= 0:
-            _end += len('opkg-to-apk-cheatsheet')
-            _ls = _s.rfind('\n', 0, _start) + 1
-            _le = _s.find('\n', _end)
-            _le = len(_s) if _le < 0 else _le + 1
-            _p.write_text(_s[:_ls] + _s[_le:])
-            print('apk cheatsheet removed')
-        else:
-            print('end marker not found, skip')
-    else:
-        print('start marker not found, skip')
-else:
-    print('profile not found, skip')
-PYS
+ PROFILE_FILE="package/base-files/files/etc/profile"
+ if [ -f "$PROFILE_FILE" ] && ! grep -q 'PATH="\$PATH:\."' "$PROFILE_FILE"; then
+ sed -i '/^export PATH=/a export PATH="$PATH:."' "$PROFILE_FILE"
+ echo "profile: PATH appended with ."
+ fi
 
-    KERNEL_VERSION=$(grep '^KERNEL_PATCHVER' target/linux/rockchip/Makefile | cut -d= -f2 | tr -d ' ')
-    [ -z "$KERNEL_VERSION" ] && KERNEL_VERSION="6.12"
-    KERNEL_CONFIG_FILE="target/linux/rockchip/config-${KERNEL_VERSION}"
-    touch "$KERNEL_CONFIG_FILE"
+ echo "===== busybox banner patch: start ====="
 
-    for opt in INET_DIAG INET_TCP_DIAG INET_UDP_DIAG INET_RAW_DIAG \
-               NF_IP_VS NETFILTER_XT_MATCH_PHYSDEV NF_NAT \
-               CGROUP_SCHED CGROUP_BPF CGROUP_PIDS CGROUP_RDMA CGROUP_NET_CLASSID \
-               BLK_CGROUP CFS_BANDWIDTH FAIR_GROUP_SCHED RT_GROUP_SCHED \
-               PWM PWM_SYSFS PWM_ROCKCHIP SENSORS_PWM_FAN \
-               LEDS_TRIGGER_NETDEV LED_TRIGGER_PHY \
-               PROC_PAGE_MONITOR; do
-        sed -i "/^# CONFIG_${opt} is not set/d" "$KERNEL_CONFIG_FILE"
-        sed -i "/^CONFIG_${opt}=/d" "$KERNEL_CONFIG_FILE"
-        echo "CONFIG_${opt}=y" >> "$KERNEL_CONFIG_FILE"
-    done
+ BUSYBOX_DEFAULTS="package/utils/busybox/Config-defaults.in"
+ if [ -f "$BUSYBOX_DEFAULTS" ]; then
+ python3 - "$BUSYBOX_DEFAULTS" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+c = open(p).read()
+pat = re.compile(
+ r'(^config[ \t]+BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET[ \t]*\n'
+ r'(?:[ \t]+.*\n)*?'
+ r'[ \t]+default[ \t]+)n\b',
+ re.MULTILINE
+)
+c2, n = pat.subn(r'\1y', c, count=1)
+n and open(p, "w").write(c2)
+print(f"busybox Config-defaults.in: patched {n}" if n else "busybox Config-defaults.in: already y or miss")
+PYEOF
+ else
+ echo "busybox Config-defaults.in: not found"
+ fi
 
-    python3 - << 'PYEOF'
+ BUSYBOX_SHELL_CONFIG="package/utils/busybox/config/shell/Config.in"
+ if [ -f "$BUSYBOX_SHELL_CONFIG" ]; then
+ python3 - "$BUSYBOX_SHELL_CONFIG" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+c = open(p).read()
+pat = re.compile(
+ r'(^config[ \t]+BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET[ \t]*\n'
+ r'(?:[ \t]+.*\n)*?'
+ r'[ \t]+default[ \t]+)(?!y\b)\S+',
+ re.MULTILINE
+)
+c2, n = pat.subn(r'\1y', c, count=1)
+n and open(p, "w").write(c2)
+print(f"busybox shell Config.in: patched {n}" if n else "busybox shell Config.in: already y or miss")
+PYEOF
+ echo "busybox shell Config.in: current block:"
+ grep -A4 '^config BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET$' "$BUSYBOX_SHELL_CONFIG" | head -5
+ else
+ echo "busybox shell Config.in: not found"
+ fi
+
+ echo "===== busybox banner patch: done ====="
+
+ KERNEL_VERSION=$(grep '^KERNEL_PATCHVER' target/linux/rockchip/Makefile | cut -d= -f2 | tr -d ' ')
+ [ -z "$KERNEL_VERSION" ] && KERNEL_VERSION="6.12"
+ KERNEL_CONFIG_FILE="target/linux/rockchip/config-${KERNEL_VERSION}"
+ touch "$KERNEL_CONFIG_FILE"
+
+ for opt in INET_DIAG INET_TCP_DIAG INET_UDP_DIAG INET_RAW_DIAG \
+ NF_IP_VS NETFILTER_XT_MATCH_PHYSDEV NF_NAT \
+ CGROUP_SCHED CGROUP_BPF CGROUP_PIDS CGROUP_RDMA CGROUP_NET_CLASSID \
+ BLK_CGROUP CFS_BANDWIDTH FAIR_GROUP_SCHED RT_GROUP_SCHED \
+ PWM PWM_SYSFS PWM_ROCKCHIP SENSORS_PWM_FAN \
+ LEDS_TRIGGER_NETDEV LED_TRIGGER_PHY \
+ PROC_PAGE_MONITOR; do
+ sed -i "/^# CONFIG_${opt} is not set/d" "$KERNEL_CONFIG_FILE"
+ sed -i "/^CONFIG_${opt}=/d" "$KERNEL_CONFIG_FILE"
+ echo "CONFIG_${opt}=y" >> "$KERNEL_CONFIG_FILE"
+ done
+
+ python3 - << 'PYEOF'
 import sys, os
 path = "scripts/gen_image_generic.sh"
 if not os.path.exists(path):
-    print(f"ERROR: {path} not found"); sys.exit(1)
+ print(f"ERROR: {path} not found"); sys.exit(1)
 
 with open(path, "r") as f:
-    content = f.read()
+ content = f.read()
 
 if "R5S_OPT_PATCHED" in content:
-    print("already patched, skip"); sys.exit(0)
+ print("already patched, skip"); sys.exit(0)
 
 if 'set $(ptgen' not in content or '-t "${ROOTFSPARTTYPE}" -p "${ROOTFSSIZE}m"' not in content:
-    print("ERROR: ptgen args not found"); sys.exit(1)
+ print("ERROR: ptgen args not found"); sys.exit(1)
 
 content = content.replace(
-    '-t "${ROOTFSPARTTYPE}" -p "${ROOTFSSIZE}m"',
-    '-t "${ROOTFSPARTTYPE}" -p "${ROOTFSSIZE}m" -t 0x83 -p 256m', 1)
+ '-t "${ROOTFSPARTTYPE}" -p "${ROOTFSSIZE}m"',
+ '-t "${ROOTFSPARTTYPE}" -p "${ROOTFSSIZE}m" -t 0x83 -p 256m', 1)
 content = "# R5S_OPT_PATCHED\n" + content
 with open(path, "w") as f:
-    f.write(content)
+ f.write(content)
 print("patched gen_image_generic.sh")
 PYEOF
 
-    mkdir -p package/custom
-    rm -rf package/custom/luci-app-amlogic
-    git clone --depth 1 "$AMLOGIC_REPO" package/custom/luci-app-amlogic 2>&1 | tail -2
-    rm -rf package/custom/luci-app-amlogic/.git
+ mkdir -p package/custom
+ rm -rf package/custom/luci-app-amlogic
+ git clone --depth 1 "$AMLOGIC_REPO" package/custom/luci-app-amlogic 2>&1 | tail -2
+ rm -rf package/custom/luci-app-amlogic/.git
 
-    mkdir -p files/sbin files/usr/bin files/etc/init.d files/etc/rc.d \
-             files/etc/uci-defaults files/etc/docker files/etc/sysctl.d \
-             files/etc/hotplug.d/net
+ mkdir -p files/sbin files/usr/bin files/etc/init.d files/etc/rc.d \
+ files/etc/uci-defaults files/etc/docker files/etc/sysctl.d \
+ files/etc/hotplug.d/net
 
-    mkdir -p package/base-files/files/etc/profile.d
+ mkdir -p package/base-files/files/etc/profile.d
 
-    cat > files/sbin/mountpoint << 'MP_EOF'
+ rm -f files/etc/profile.d/99-r5s-welcome.sh
+ rm -f files/etc/profile.d/apk-cheatsheet.sh
+
+ cat > files/sbin/mountpoint << 'MP_EOF'
 #!/bin/sh
 QUIET=0; DEV=0
 while [ $# -gt 0 ]; do
-    case "$1" in
-        -q) QUIET=1; shift ;;
-        -d) DEV=1; shift ;;
-        --) shift; break ;;
-        -*) shift ;;
-        *) break ;;
-    esac
+ case "$1" in
+ -q) QUIET=1; shift ;;
+ -d) DEV=1; shift ;;
+ --) shift; break ;;
+ -*) shift ;;
+ *) break ;;
+ esac
 done
 [ -z "$1" ] && { [ $QUIET -eq 0 ] && echo "usage: mountpoint [-q] [-d] path" >&2; exit 1; }
 RAW="$1"
@@ -113,33 +145,33 @@ RAW="$1"
 TARGET=$(readlink -f "$RAW" 2>/dev/null || echo "$RAW")
 FOUND=0; DEVNAME=""
 if [ -r /proc/mounts ]; then
-    while read -r d m _rest; do
-        m_clean=$(printf '%b' "$(echo "$m" | sed 's/\\040/ /g; s/\\011/\t/g; s/\\012/\n/g; s/\\134/\\/g')")
-        [ "$m_clean" = "$TARGET" ] && { FOUND=1; DEVNAME="$d"; break; }
-    done < /proc/mounts
+ while read -r d m _rest; do
+ m_clean=$(printf '%b' "$(echo "$m" | sed 's/\\040/ /g; s/\\011/\t/g; s/\\012/\n/g; s/\\134/\\/g')")
+ [ "$m_clean" = "$TARGET" ] && { FOUND=1; DEVNAME="$d"; break; }
+ done < /proc/mounts
 fi
 if [ $FOUND -eq 1 ]; then
-    [ $QUIET -eq 1 ] && exit 0
-    [ $DEV -eq 1 ] && echo "$DEVNAME" || echo "$TARGET is a mountpoint"
-    exit 0
+ [ $QUIET -eq 1 ] && exit 0
+ [ $DEV -eq 1 ] && echo "$DEVNAME" || echo "$TARGET is a mountpoint"
+ exit 0
 fi
 [ $QUIET -eq 0 ] && echo "$TARGET is not a mountpoint" >&2
 exit 1
 MP_EOF
-    chmod +x files/sbin/mountpoint
+ chmod +x files/sbin/mountpoint
 
-    cat > files/etc/init.d/rc.local << 'INITEOF'
+ cat > files/etc/init.d/rc.local << 'INITEOF'
 #!/bin/sh /etc/rc.common
 START=95
 
 boot() {
-    [ -f /etc/rc.local ] && sh /etc/rc.local
+ [ -f /etc/rc.local ] && sh /etc/rc.local
 }
 INITEOF
-    chmod +x files/etc/init.d/rc.local
-    ln -sf ../init.d/rc.local files/etc/rc.d/S95rc.local
+ chmod +x files/etc/init.d/rc.local
+ ln -sf ../init.d/rc.local files/etc/rc.d/S95rc.local
 
-    cat > files/etc/rc.local << 'RCEOF'
+ cat > files/etc/rc.local << 'RCEOF'
 #!/bin/sh
 LOG=/tmp/opt-init.log
 exec >>"$LOG" 2>&1
@@ -147,8 +179,8 @@ echo "=== $(date +%FT%T) opt-init ==="
 
 ROOT_DEV=$(findmnt -n -o SOURCE /rom 2>/dev/null | head -1)
 [ ! -b "$ROOT_DEV" ] && {
-    PARTUUID=$(sed -n 's/.*root=PARTUUID=\([^ ]*\).*/\1/p' /proc/cmdline)
-    [ -n "$PARTUUID" ] && ROOT_DEV=$(blkid -t "PARTUUID=$PARTUUID" -o device 2>/dev/null | head -1)
+ PARTUUID=$(sed -n 's/.*root=PARTUUID=\([^ ]*\).*/\1/p' /proc/cmdline)
+ [ -n "$PARTUUID" ] && ROOT_DEV=$(blkid -t "PARTUUID=$PARTUUID" -o device 2>/dev/null | head -1)
 }
 [ ! -b "$ROOT_DEV" ] && ROOT_DEV=$(sed -n 's/.*root=\(\/dev\/[^ ]*\).*/\1/p' /proc/cmdline)
 echo "root=$ROOT_DEV"
@@ -156,9 +188,9 @@ REAL=$(readlink -f "$ROOT_DEV" 2>/dev/null)
 [ -b "$REAL" ] && ROOT_DEV="$REAL"
 
 case "$ROOT_DEV" in
-    /dev/mmcblk*p*)     DISK="/dev/$(basename "$ROOT_DEV" | sed 's/p[0-9]*$//')"; P="p" ;;
-    /dev/sd[a-z][0-9]*) DISK="/dev/$(basename "$ROOT_DEV" | sed 's/[0-9]*$//')"; P="" ;;
-    *) echo "no disk"; exit 0 ;;
+ /dev/mmcblk*p*) DISK="/dev/$(basename "$ROOT_DEV" | sed 's/p[0-9]*$//')"; P="p" ;;
+ /dev/sd[a-z][0-9]*) DISK="/dev/$(basename "$ROOT_DEV" | sed 's/[0-9]*$//')"; P="" ;;
+ *) echo "no disk"; exit 0 ;;
 esac
 OPT_DEV="${DISK}${P}3"
 [ -b "$OPT_DEV" ] || { echo "no p3"; exit 0; }
@@ -174,60 +206,60 @@ DS=$(cat /sys/class/block/$(basename "$DISK")/size 2>/dev/null)
 PS=$(cat /sys/class/block/$(basename "$OPT_DEV")/start 2>/dev/null)
 PC=$(cat /sys/class/block/$(basename "$OPT_DEV")/size 2>/dev/null)
 if [ -n "$DS" ] && [ -n "$PS" ] && [ -n "$PC" ] && [ "$PC" -lt $((DS - PS - 33)) ]; then
-    echo "resize p3: $PC -> $((DS - PS - 33))"
-    parted -s "$DISK" resizepart 3 100% 2>/dev/null
-    partprobe "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true
-    sleep 2
+ echo "resize p3: $PC -> $((DS - PS - 33))"
+ parted -s "$DISK" resizepart 3 100% 2>/dev/null
+ partprobe "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true
+ sleep 2
 fi
 
 FSTYPE=$(blkid -s TYPE -o value "$OPT_DEV" 2>/dev/null)
 if [ "$FSTYPE" != "ext4" ]; then
-    mkfs.ext4 -L opt -F "$OPT_DEV"
+ mkfs.ext4 -L opt -F "$OPT_DEV"
 else
-    e2fsck -fy "$OPT_DEV" >/dev/null 2>&1 || true
-    resize2fs "$OPT_DEV" 2>/dev/null || mkfs.ext4 -L opt -F "$OPT_DEV"
+ e2fsck -fy "$OPT_DEV" >/dev/null 2>&1 || true
+ resize2fs "$OPT_DEV" 2>/dev/null || mkfs.ext4 -L opt -F "$OPT_DEV"
 fi
 
 UUID=$(blkid -s UUID -o value "$OPT_DEV" 2>/dev/null)
 [ -n "$UUID" ] && {
-    [ "$(uci -q get fstab.@mount[-1].uuid)" = "$UUID" ] || {
-        while uci -q delete fstab.@mount[-1]; do :; done
-        uci add fstab mount >/dev/null
-        uci set fstab.@mount[-1].target='/opt'
-        uci set fstab.@mount[-1].uuid="$UUID"
-        uci set fstab.@mount[-1].fstype='ext4'
-        uci set fstab.@mount[-1].options='rw,relatime'
-        uci set fstab.@mount[-1].enabled='1'
-        uci commit fstab
-    }
-    mkdir -p /opt/docker
-    chmod 0700 /opt/docker
-    mount -t ext4 "$OPT_DEV" /opt
-    echo "mounted: $(df -h /opt 2>/dev/null | tail -1)"
+ [ "$(uci -q get fstab.@mount[-1].uuid)" = "$UUID" ] || {
+ while uci -q delete fstab.@mount[-1]; do :; done
+ uci add fstab mount >/dev/null
+ uci set fstab.@mount[-1].target='/opt'
+ uci set fstab.@mount[-1].uuid="$UUID"
+ uci set fstab.@mount[-1].fstype='ext4'
+ uci set fstab.@mount[-1].options='rw,relatime'
+ uci set fstab.@mount[-1].enabled='1'
+ uci commit fstab
+ }
+ mkdir -p /opt/docker
+ chmod 0700 /opt/docker
+ mount -t ext4 "$OPT_DEV" /opt
+ echo "mounted: $(df -h /opt 2>/dev/null | tail -1)"
 }
 echo "=== done ==="
 exit 0
 RCEOF
-    chmod +x files/etc/rc.local
+ chmod +x files/etc/rc.local
 
-    cat > files/etc/hotplug.d/net/99-led-netdev << 'HOTPLUG_EOF'
+ cat > files/etc/hotplug.d/net/99-led-netdev << 'HOTPLUG_EOF'
 #!/bin/sh
 [ "$ACTION" = "add" ] || exit 0
 (
-    i=0
-    while [ $i -lt 30 ]; do
-        if [ -e /sys/class/net/eth0 ] && [ -e /sys/class/net/eth1 ] && [ -e /sys/class/net/eth2 ]; then
-            /etc/init.d/led restart >/dev/null 2>&1
-            exit 0
-        fi
-        sleep 1
-        i=$((i+1))
-    done
+ i=0
+ while [ $i -lt 30 ]; do
+ if [ -e /sys/class/net/eth0 ] && [ -e /sys/class/net/eth1 ] && [ -e /sys/class/net/eth2 ]; then
+ /etc/init.d/led restart >/dev/null 2>&1
+ exit 0
+ fi
+ sleep 1
+ i=$((i+1))
+ done
 ) &
 HOTPLUG_EOF
-    chmod +x files/etc/hotplug.d/net/99-led-netdev
+ chmod +x files/etc/hotplug.d/net/99-led-netdev
 
-    cat > files/etc/sysctl.d/99-r5s.conf << 'EOF'
+ cat > files/etc/sysctl.d/99-r5s.conf << 'EOF'
 net.core.rmem_max = 67108864
 net.core.wmem_max = 67108864
 net.core.optmem_max = 65535
@@ -250,13 +282,13 @@ net.netfilter.nf_conntrack_helper=1
 net.core.default_qdisc = fq_codel
 EOF
 
-    cat > files/etc/uci-defaults/99-custom << 'EOF'
+ cat > files/etc/uci-defaults/99-custom << 'EOF'
 #!/bin/sh
 
 if ! uci show network 2>/dev/null | grep -qE "\.name=['\"]?docker0['\"]?"; then
-    uci add network device >/dev/null
-    uci set network.@device[-1].type='bridge'
-    uci set network.@device[-1].name='docker0'
+ uci add network device >/dev/null
+ uci set network.@device[-1].type='bridge'
+ uci set network.@device[-1].name='docker0'
 fi
 
 uci set network.lan.ipaddr='192.168.3.3/24'
@@ -336,14 +368,14 @@ uci delete luci.themes.Argon 2>/dev/null || true
 uci commit luci
 
 for f in /etc/apk/repositories.d/*.list; do
-    [ -f "$f" ] && sed -i '/clashoo/d; /dockerfeed/d' "$f"
+ [ -f "$f" ] && sed -i '/clashoo/d; /dockerfeed/d' "$f"
 done
 
 SSHD_CONFIG="/etc/ssh/sshd_config"
 if [ -f "$SSHD_CONFIG" ] && [ -x /etc/init.d/sshd ]; then
-    sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' "$SSHD_CONFIG"
-    /etc/init.d/sshd enable
-    /etc/init.d/sshd restart
+ sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' "$SSHD_CONFIG"
+ /etc/init.d/sshd enable
+ /etc/init.d/sshd restart
 fi
 
 uci -q delete system.wan_led 2>/dev/null
@@ -354,16 +386,16 @@ uci -q delete system.led_lan1 2>/dev/null
 uci -q delete system.led_lan2 2>/dev/null
 
 add_led() {
-    local name="$1" sysfs="$2" dev="$3"
-    uci set "system.led_${name}=led"
-    uci set "system.led_${name}.name=$(echo $name | tr a-z A-Z)"
-    uci set "system.led_${name}.sysfs=${sysfs}"
-    uci set "system.led_${name}.trigger=netdev"
-    uci set "system.led_${name}.dev=${dev}"
-    uci set "system.led_${name}.mode=link"
+ local name="$1" sysfs="$2" dev="$3"
+ uci set "system.led_${name}=led"
+ uci set "system.led_${name}.name=$(echo $name | tr a-z A-Z)"
+ uci set "system.led_${name}.sysfs=${sysfs}"
+ uci set "system.led_${name}.trigger=netdev"
+ uci set "system.led_${name}.dev=${dev}"
+ uci set "system.led_${name}.mode=link"
 }
 
-add_led wan  "green:wan"   eth0
+add_led wan "green:wan" eth0
 add_led lan1 "green:lan-1" eth1
 add_led lan2 "green:lan-2" eth2
 
@@ -373,26 +405,29 @@ uci commit system
 
 exit 0
 EOF
-    chmod +x files/etc/uci-defaults/99-custom
+ chmod +x files/etc/uci-defaults/99-custom
 
-    cat > files/etc/docker/daemon.json << 'EOF'
+ cat > files/etc/docker/daemon.json << 'EOF'
 {
-  "data-root": "/opt/docker",
-  "registry-mirrors": ["https://docker.1ms.run"],
-  "dns": ["223.5.5.5", "119.29.29.29"],
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "10m", "max-file": "3" },
-  "iptables": true,
-  "ip-forward": true,
-  "ip-masq": true
+ "data-root": "/opt/docker",
+ "registry-mirrors": ["https://docker.1ms.run"],
+ "dns": ["223.5.5.5", "119.29.29.29"],
+ "log-driver": "json-file",
+ "log-opts": { "max-size": "10m", "max-file": "3" },
+ "iptables": true,
+ "ip-forward": true,
+ "ip-masq": true
 }
 EOF
 
-    cat > package/base-files/files/etc/profile.d/apk-cheatsheet.sh << 'WELCOME_EOF'
+ cat > package/base-files/files/etc/profile.d/apk-cheatsheet.sh << 'WELCOME_EOF'
 #!/bin/sh
+[ -n "$_R5S_WELCOME_DONE" ] && return 0
+export _R5S_WELCOME_DONE=1
+
 case "$-" in
-    *i*) ;;
-    *) return 0 ;;
+ *i*) ;;
+ *) return 0 ;;
 esac
 [ -n "$SSH_TTY" ] || [ -t 0 ] || return 0
 
@@ -410,307 +445,372 @@ command -v uci >/dev/null 2>&1 && LAN_IP=$(uci -q get network.lan.ipaddr 2>/dev/
 
 DOCKER_PATH="/opt/docker"
 command -v uci >/dev/null 2>&1 && {
-    DR=$(uci -q get dockerd.globals.data_root 2>/dev/null)
-    [ -n "$DR" ] && DOCKER_PATH="$DR"
+ DR=$(uci -q get dockerd.globals.data_root 2>/dev/null)
+ [ -n "$DR" ] && DOCKER_PATH="$DR"
 }
 
 if [ -r /proc/uptime ]; then
-    US=$(awk '{print int($1)}' /proc/uptime)
-    D=$((US/86400)); H=$((US%86400/3600)); M=$((US%3600/60))
-    if [ $D -gt 0 ]; then UPTIME="${D}d ${H}h ${M}m"
-    elif [ $H -gt 0 ]; then UPTIME="${H}h ${M}m"
-    else UPTIME="${M}m"; fi
+ US=$(awk '{print int($1)}' /proc/uptime)
+ D=$((US/86400)); H=$((US%86400/3600)); M=$((US%3600/60))
+ if [ $D -gt 0 ]; then UPTIME="${D}d ${H}h ${M}m"
+ elif [ $H -gt 0 ]; then UPTIME="${H}h ${M}m"
+ else UPTIME="${M}m"; fi
 else UPTIME="-"; fi
 
 TEMP="-"
 for z in /sys/class/thermal/thermal_zone*/temp; do
-    [ -r "$z" ] || continue
-    T=$(cat "$z" 2>/dev/null)
-    case "$T" in
-        ''|*[!0-9-]*) continue ;;
-    esac
-    if [ "$T" -gt 0 ]; then
-        TEMP="$((T/1000)).$(( (T%1000)/100 ))°C"
-        break
-    fi
+ [ -r "$z" ] || continue
+ T=$(cat "$z" 2>/dev/null)
+ case "$T" in
+ ''|*[!0-9-]*) continue ;;
+ esac
+ if [ "$T" -gt 0 ]; then
+ TEMP="$((T/1000)).$(( (T%1000)/100 ))°C"
+ break
+ fi
 done
 if [ "$TEMP" = "-" ]; then
-    for h in /sys/class/hwmon/hwmon*/temp1_input; do
-        [ -r "$h" ] || continue
-        T=$(cat "$h" 2>/dev/null)
-        case "$T" in
-            ''|*[!0-9-]*) continue ;;
-        esac
-        if [ "$T" -gt 0 ]; then
-            TEMP="$((T/1000)).$(( (T%1000)/100 ))°C"
-            break
-        fi
-    done
+ for h in /sys/class/hwmon/hwmon*/temp1_input; do
+ [ -r "$h" ] || continue
+ T=$(cat "$h" 2>/dev/null)
+ case "$T" in
+ ''|*[!0-9-]*) continue ;;
+ esac
+ if [ "$T" -gt 0 ]; then
+ TEMP="$((T/1000)).$(( (T%1000)/100 ))°C"
+ break
+ fi
+ done
 fi
 
 if [ -t 1 ]; then
-    D='\033[0;90m'
-    C='\033[0;36m'
-    K='\033[0;33m'
-    V='\033[0;37m'
-    R='\033[0m'
+ D='\033[0;90m'
+ C='\033[0;36m'
+ K='\033[0;33m'
+ V='\033[0;37m'
+ R='\033[0m'
 else
-    D=''; C=''; K=''; V=''; R=''
+ D=''; C=''; K=''; V=''; R=''
 fi
 
 SEP_LEN=49
 SEP=$(printf '%.0s─' $(seq 1 $SEP_LEN))
 
 printf "\n"
-printf "  ${C}NanoPi R5S${R}  ${D}·${R}  ${V}${HOST}${R}\n"
+printf " ${C}NanoPi R5S${R} ${D}·${R} ${V}${HOST}${R}\n"
 printf "${D}%s${R}\n" "$SEP"
-printf "  ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
-    "OS"     "OpenWrt ${OS_VER}" "Kernel" "${KVER}"
-printf "  ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
-    "LAN"    "${LAN_IP}" "Uptime" "${UPTIME}"
-printf "  ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
-    "Docker" "${DOCKER_PATH}" "CPU" "${TEMP}"
+printf " ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
+ "OS" "OpenWrt ${OS_VER}" "Kernel" "${KVER}"
+printf " ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
+ "LAN" "${LAN_IP}" "Uptime" "${UPTIME}"
+printf " ${K}%-6s${R} ${V}%-24s${R} ${K}%-6s${R} ${V}%s${R}\n" \
+ "Docker" "${DOCKER_PATH}" "CPU" "${TEMP}"
 printf "${D}%s${R}\n" "$SEP"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "apk add <pkg>"               "安装软件包"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "apk del <pkg>"               "卸载软件包"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "apk update && apk upgrade"   "更新全部软件包"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "/etc/init.d/dockerd restart" "重启 Docker 服务"
-printf "  ${C}%-30s${R} ${D}%s${R}\n" "df -h ${DOCKER_PATH}"        "查看磁盘占用"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "apk add <pkg>" "安装软件包"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "apk del <pkg>" "卸载软件包"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "apk update && apk upgrade" "更新全部软件包"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "/etc/init.d/dockerd restart" "重启 Docker 服务"
+printf " ${C}%-30s${R} ${D}%s${R}\n" "df -h ${DOCKER_PATH}" "查看磁盘占用"
 printf "\n"
 WELCOME_EOF
-    chmod +x package/base-files/files/etc/profile.d/apk-cheatsheet.sh
+ chmod +x package/base-files/files/etc/profile.d/apk-cheatsheet.sh
 
-    : > package/base-files/files/etc/banner
+ : > package/base-files/files/etc/banner
 }
 
-pre_build() {
-    make target/linux/prepare V=s > /tmp/kernel_prepare.log 2>&1 || true
+apply_r5s_fan_dts() {
+ local dts="$1"
+ local label="$2"
+ local missing=""
 
-    local DTS=""
-    DTS=$(find build_dir/target-* -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && DTS=$(find build_dir -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" -not -path "*/toolchain-*" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && DTS=$(find . -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" -not -path "./build_dir/*" 2>/dev/null | head -1)
-    [ -z "$DTS" ] && { echo "::error::r5s dts not found"; find build_dir -name "rk3568-nanopi-r5s.dts" 2>/dev/null || true; exit 1; }
-    echo "$DTS" | grep -q "toolchain-" && { echo "::error::DTS hit toolchain copy: $DTS"; find build_dir -name "rk3568-nanopi-r5s.dts" 2>/dev/null || true; exit 1; }
+ [ -f "$dts" ] || { echo "$label: FAIL (not a file)"; return 1; }
 
-    echo "DTS: $DTS"
-
-    if grep -q "R5S_FAN_V2" "$DTS"; then
-        echo "dts already patched (v2)"; return 0
-    fi
-
-    if [ -f "${DTS}.clean" ]; then
-        echo "restore DTS from .clean"
-        cp "${DTS}.clean" "$DTS"
-    elif ! grep -qE "pwm11m0_pins|pwm4_fan_pins|pwm-fan" "$DTS"; then
-        echo "backup clean DTS to .clean"
-        cp "$DTS" "${DTS}.clean"
-    else
-        echo "strip old pwm-fan injection"
-        awk '
-            /^&pwm11 \{/ { in_old=1; next }
-            /^&pwm4 \{/  { in_old=1; next }
-            in_old && /^\};$/ { in_old=0; next }
-            in_old { next }
-            { print }
-        ' "$DTS" > "$DTS.tmp" && mv "$DTS.tmp" "$DTS"
-    fi
-
-    cat >> "$DTS" << 'DTS_EOF'
+ if ! grep -q "R5S_FAN_V2" "$dts"; then
+ if grep -qE "pwm11m0_pins|pwm4_fan_pins|pwm-fan" "$dts"; then
+ awk '
+ /^&pwm11 \{/ { in_old=1; next }
+ /^&pwm4 \{/ { in_old=1; next }
+ in_old && /^\};$/ { in_old=0; next }
+ in_old { next }
+ { print }
+ ' "$dts" > "$dts.tmp" && mv "$dts.tmp" "$dts"
+ fi
+ cat >> "$dts" << 'DTS_EOF'
 
 // ===== R5S_FAN_V2 =====
 &pwm0 {
-    status = "okay";
-    pinctrl-names = "default";
-    pinctrl-0 = <&pwm0m0_pins>;
+ status = "okay";
+ pinctrl-names = "default";
+ pinctrl-0 = <&pwm0m0_pins>;
 };
 
 / {
-    fan: pwm-fan {
-        compatible = "pwm-fan";
-        cooling-levels = <0 18 102 170 255>;
-        fan-supply = <&vcc5v0_sys>;
-        pwms = <&pwm0 0 50000 0>;
-        #cooling-cells = <2>;
-        status = "okay";
-    };
+ fan: pwm-fan {
+ compatible = "pwm-fan";
+ cooling-levels = <0 18 102 170 255>;
+ fan-supply = <&vcc5v0_sys>;
+ pwms = <&pwm0 0 50000 0>;
+ #cooling-cells = <2>;
+ status = "okay";
+ };
 };
 
 &cpu_thermal {
-    trips {
-        cpu_warm: cpu_warm {
-            temperature = <45000>;
-            hysteresis = <2000>;
-            type = "active";
-        };
-        cpu_hot: cpu_hot {
-            temperature = <50000>;
-            hysteresis = <2000>;
-            type = "active";
-        };
-    };
-    cooling-maps {
-        map_warm {
-            trip = <&cpu_warm>;
-            cooling-device = <&fan 1 1>;
-        };
-        map_hot {
-            trip = <&cpu_hot>;
-            cooling-device = <&fan 2 4>;
-        };
-    };
+ trips {
+ cpu_warm: cpu_warm {
+ temperature = <45000>;
+ hysteresis = <2000>;
+ type = "active";
+ };
+ cpu_hot: cpu_hot {
+ temperature = <50000>;
+ hysteresis = <2000>;
+ type = "active";
+ };
+ };
+ cooling-maps {
+ map_warm {
+ trip = <&cpu_warm>;
+ cooling-device = <&fan 1 1>;
+ };
+ map_hot {
+ trip = <&cpu_hot>;
+ cooling-device = <&fan 2 4>;
+ };
+ };
 };
 // ===== END R5S_FAN_V2 =====
 DTS_EOF
-    echo "pwm-fan v2 injected: pwm0 (GPIO0_B7), 50000ns, 5-level"
+ fi
+
+ grep -qE 'compatible[[:space:]]*=[[:space:]]*"pwm-fan"' "$dts" || missing="$missing compatible"
+ grep -qE 'cooling-levels[[:space:]]*=[[:space:]]*<0[[:space:]]+18[[:space:]]+102[[:space:]]+170[[:space:]]+255>' "$dts" || missing="$missing cooling-levels"
+ grep -qE 'pwms[[:space:]]*=[[:space:]]*<&pwm0[[:space:]]+0[[:space:]]+50000[[:space:]]+0>' "$dts" || missing="$missing pwms"
+ grep -qE 'pinctrl-0[[:space:]]*=[[:space:]]*<&pwm0m0_pins>' "$dts" || missing="$missing pinctrl-0"
+ grep -qE 'cooling-device[[:space:]]*=[[:space:]]*<&fan[[:space:]]+[0-9]+[[:space:]]+[0-9]+>' "$dts" || missing="$missing cooling-device"
+ grep -q 'R5S_FAN_V2' "$dts" || missing="$missing marker"
+
+ if [ -n "$missing" ]; then
+ echo "$label: FAIL (missing:$missing)"
+ return 1
+ fi
+ echo "$label: PASS $dts"
+ return 0
+}
+
+pre_build() {
+ echo "===== busybox quiet-shell ====="
+ sed -i '/^# CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET is not set/d' .config
+ sed -i '/^CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=/d' .config
+ echo 'CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=y' >> .config
+ grep -q '^CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=y' .config \
+ || { echo "ERROR: .config write failed"; exit 1; }
+ echo "config: CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=y"
+
+ make package/busybox/clean V=s > /tmp/busybox_clean.log 2>&1 || true
+ cleaned=0
+ for d in build_dir/target-*/busybox-*; do
+ [ -d "$d" ] && { rm -rf "$d"; cleaned=$((cleaned+1)); }
+ done
+ echo "cleaned: busybox build dirs ($cleaned)"
+
+ echo "===== fan DTS injection (source-layer only) ====="
+ timeout 20m make target/linux/prepare V=s > /tmp/kernel_prepare.log 2>&1 || true
+
+ dts_list=$(find build_dir -type f -path "*/arch/arm64/boot/dts/rockchip/rk3568-nanopi-r5s.dts" 2>/dev/null)
+ if [ -z "$dts_list" ]; then
+ echo "ERROR: no rk3568-nanopi-r5s.dts found; target/linux/prepare failed"
+ tail -40 /tmp/kernel_prepare.log || true
+ exit 1
+ fi
+
+ count_target=0; count_toolchain=0
+ while IFS= read -r dts; do
+ [ -z "$dts" ] && continue
+ case "$dts" in
+ build_dir/target-*) label="target-${count_target}"; count_target=$((count_target+1)) ;;
+ build_dir/toolchain-*) label="toolchain-${count_toolchain}"; count_toolchain=$((count_toolchain+1)) ;;
+ *) label="other" ;;
+ esac
+ apply_r5s_fan_dts "$dts" "$label" || exit 1
+ done <<< "$dts_list"
+
+ echo "copies: target=$count_target toolchain=$count_toolchain"
+ if [ "$count_target" -eq 0 ]; then
+ echo "ERROR: no target DTS patched; fan config will NOT reach firmware"
+ tail -40 /tmp/kernel_prepare.log || true
+ exit 1
+ fi
+
+ rm_src=0; rm_kdir=0; rm_fit=0
+ for d in build_dir/target-*/linux-*/linux-*/arch/arm64/boot/dts/rockchip; do
+ [ -d "$d" ] || continue
+ for f in "$d/rk3568-nanopi-r5s.dtb" "$d/.rk3568-nanopi-r5s.dtb.cmd" "$d/.rk3568-nanopi-r5s.dtb.d"; do
+ [ -e "$f" ] && { rm -f "$f"; rm_src=$((rm_src+1)); }
+ done
+ done
+ for f in build_dir/target-*/linux-*/linux-*/rk3568-nanopi-r5s.dtb \
+ build_dir/target-*/linux-*/linux-*/.rk3568-nanopi-r5s.dtb.cmd \
+ build_dir/target-*/linux-*/linux-*/.rk3568-nanopi-r5s.dtb.d; do
+ [ -e "$f" ] && { rm -f "$f"; rm_kdir=$((rm_kdir+1)); }
+ done
+ for f in bin/targets/rockchip/armv8/kernel.img \
+ bin/targets/rockchip/armv8/.kernel.img.*; do
+ [ -e "$f" ] && { rm -f "$f"; rm_fit=$((rm_fit+1)); }
+ done
+
+ echo "removed: src-dtb=$rm_src kdir-dtb=$rm_kdir fit=$rm_fit"
+ echo "NOTE: final DTB/FIT built by make -j3; verify with ./check-r5s-fan.sh <firmware>.img.gz"
+ echo "===== pre_build done ====="
 }
 
 cache_restore() {
-    if docker pull "$CACHE_IMAGE" 2>/dev/null; then
-        cd /workdir
-        docker create --name cache_container "$CACHE_IMAGE" /bin/true > /dev/null
-        docker export cache_container > cache_exported.tar
-        docker rm cache_container > /dev/null
-        docker rmi "$CACHE_IMAGE" -f > /dev/null 2>&1 || true
+ if docker pull "$CACHE_IMAGE" 2>/dev/null; then
+ cd /workdir
+ docker create --name cache_container "$CACHE_IMAGE" /bin/true > /dev/null
+ docker export cache_container > cache_exported.tar
+ docker rm cache_container > /dev/null
+ docker rmi "$CACHE_IMAGE" -f > /dev/null 2>&1 || true
 
-        tar -xf cache_exported.tar --wildcards "op_cache_raw_*" 2>/dev/null || true
+ tar -xf cache_exported.tar --wildcards "op_cache_raw_*" 2>/dev/null || true
 
-        if ls op_cache_raw_* 1> /dev/null 2>&1; then
-            cat op_cache_raw_* | tar -I "zstd -T0" -xf - -C /workdir/openwrt/
-            echo "cache restored"
-        fi
-        rm -f cache_exported.tar op_cache_raw_*
-    else
-        echo "no cache"
-    fi
-    df -hT
+ if ls op_cache_raw_* 1> /dev/null 2>&1; then
+ cat op_cache_raw_* | tar -I "zstd -T0" -xf - -C /workdir/openwrt/
+ echo "cache restored"
+ fi
+ rm -f cache_exported.tar op_cache_raw_*
+ else
+ echo "no cache"
+ fi
+ df -hT
 }
 
 cache_save() {
-    cd /workdir/openwrt
-    for linux_dir in build_dir/target-*/linux-*/; do
-        [ -d "$linux_dir" ] && (cd "$linux_dir" && ls -dt linux-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
-    done
-    [ -d "build_dir" ] && (cd build_dir && ls -dt toolchain-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
-    if [ -d "staging_dir" ]; then
-        (cd staging_dir && ls -dt target-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
-        (cd staging_dir && ls -dt toolchain-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
-    fi
+ cd /workdir/openwrt
+ for linux_dir in build_dir/target-*/linux-*/; do
+ [ -d "$linux_dir" ] && (cd "$linux_dir" && ls -dt linux-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
+ done
+ [ -d "build_dir" ] && (cd build_dir && ls -dt toolchain-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
+ if [ -d "staging_dir" ]; then
+ (cd staging_dir && ls -dt target-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
+ (cd staging_dir && ls -dt toolchain-* 2>/dev/null | tail -n +2 | xargs -I {} rm -rf "{}")
+ fi
 
-    find dl -type f | xargs -r touch -t 200001010000
-    tar -I "zstd -T0 -10" -cf - build_dir staging_dir dl | split -a 3 -d -b 5000M - /workdir/op_cache_raw_
+ find dl -type f | xargs -r touch -t 200001010000
+ tar -I "zstd -T0 -10" -cf - build_dir staging_dir dl | split -a 3 -d -b 5000M - /workdir/op_cache_raw_
 
-    cd /workdir
-    echo "FROM scratch" > Dockerfile
-    count=1
-    for f in op_cache_raw_*; do
-        layer_dir="layer$count"
-        mkdir -p "$layer_dir"
-        mv "$f" "$layer_dir/"
-        echo "COPY $layer_dir /" >> Dockerfile
-        count=$((count + 1))
-    done
+ cd /workdir
+ echo "FROM scratch" > Dockerfile
+ count=1
+ for f in op_cache_raw_*; do
+ layer_dir="layer$count"
+ mkdir -p "$layer_dir"
+ mv "$f" "$layer_dir/"
+ echo "COPY $layer_dir /" >> Dockerfile
+ count=$((count + 1))
+ done
 
-    docker build -t "$CACHE_IMAGE" .
-    docker push "$CACHE_IMAGE"
+ docker build -t "$CACHE_IMAGE" .
+ docker push "$CACHE_IMAGE"
 
-    rm -rf layer* Dockerfile op_cache_raw_* cache_exported.tar
-    docker rmi "$CACHE_IMAGE" -f > /dev/null 2>&1 || true
-    docker builder prune -a -f > /dev/null 2>&1 || true
-    df -hT
+ rm -rf layer* Dockerfile op_cache_raw_* cache_exported.tar
+ docker rmi "$CACHE_IMAGE" -f > /dev/null 2>&1 || true
+ docker builder prune -a -f > /dev/null 2>&1 || true
+ df -hT
 }
 
 config_stage() {
-    for opt in CONFIG_ALL_KMODS CONFIG_ALL_NONSHARED CONFIG_DEVEL CONFIG_BUILDBOT; do
-        sed -i "s/^${opt}=.*/# ${opt} is not set/" .config || true
-        grep -q "^# ${opt} is not set" .config || echo "# ${opt} is not set" >> .config
-    done
+ sed -i "/^# CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET is not set/d" .config
+ sed -i "/^CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=/d" .config
+ echo "CONFIG_BUSYBOX_CONFIG_FEATURE_SH_EXTRA_QUIET=y" >> .config
 
-    ENABLE_PKGS="
-    bc vsftpd sudo unzip file procd logrotate coreutils-stat wireguard-tools python3-light wget-ssl
-    bash perl parted curl dosfstools e2fsprogs resize2fs lsblk block-mount blkid
-    python3-requests python3-paramiko python3-pytz python3-dateutil python3-bs4
-    coreutils-timeout coreutils-date
-    "
-    for pkg in $ENABLE_PKGS; do
-        sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
-        sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/CONFIG_PACKAGE_${pkg}=y/" .config
-        grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || echo "CONFIG_PACKAGE_${pkg}=y" >> .config
-    done
+ for opt in CONFIG_ALL_KMODS CONFIG_ALL_NONSHARED CONFIG_DEVEL CONFIG_BUILDBOT; do
+ sed -i "s/^${opt}=.*/# ${opt} is not set/" .config || true
+ grep -q "^# ${opt} is not set" .config || echo "# ${opt} is not set" >> .config
+ done
 
-    for pkg in clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn kmod-inet-diag \
-               luci-app-amlogic luci-lib-nixio \
-               luci-app-ttyd ttyd luci-i18n-ttyd-zh-cn \
-               luci-app-dockerman luci-lib-docker luci-i18n-dockerman-zh-cn \
-               openssh-sftp-server \
-               iptables-nft \
-               iptables-mod-conntrack-extra iptables-mod-ipopt iptables-mod-extra iptables-mod-filter \
-               ip6tables-nft ip6tables-extra \
-               sgdisk gptfdisk; do
-        sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
-        sed -i "/^CONFIG_PACKAGE_${pkg}=/d" .config
-        echo "CONFIG_PACKAGE_${pkg}=y" >> .config
-    done
+ ENABLE_PKGS="
+ bc vsftpd sudo unzip file procd logrotate coreutils-stat wireguard-tools python3-light wget-ssl
+ bash perl parted curl dosfstools e2fsprogs resize2fs lsblk block-mount blkid
+ python3-requests python3-paramiko python3-pytz python3-dateutil python3-bs4
+ coreutils-timeout coreutils-date
+ "
+ for pkg in $ENABLE_PKGS; do
+ sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
+ sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/CONFIG_PACKAGE_${pkg}=y/" .config
+ grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+ done
 
-    for pkg in mount-utils util-linux-mountpoint; do
-        sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
-        sed -i "/^CONFIG_PACKAGE_${pkg}=/d" .config
-        echo "CONFIG_PACKAGE_${pkg}=y" >> .config
-    done
+ for pkg in clashoo luci-app-clashoo luci-i18n-clashoo-zh-cn kmod-inet-diag \
+ luci-app-amlogic luci-lib-nixio \
+ luci-app-ttyd ttyd luci-i18n-ttyd-zh-cn \
+ luci-app-dockerman luci-lib-docker luci-i18n-dockerman-zh-cn \
+ openssh-sftp-server \
+ iptables-nft \
+ iptables-mod-conntrack-extra iptables-mod-ipopt iptables-mod-extra iptables-mod-filter \
+ ip6tables-nft ip6tables-extra \
+ sgdisk gptfdisk \
+ kmod-hwmon-pwmfan; do
+ sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
+ sed -i "/^CONFIG_PACKAGE_${pkg}=/d" .config
+ echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+ done
 
-    for pkg in iptables-zz-legacy ip6tables-zz-legacy iptables-legacy; do
-        sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/# CONFIG_PACKAGE_${pkg} is not set/" .config
-        grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
-          echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
-    done
+ for pkg in mount-utils util-linux-mountpoint; do
+ sed -i "/^# CONFIG_PACKAGE_${pkg} is not set/d" .config
+ sed -i "/^CONFIG_PACKAGE_${pkg}=/d" .config
+ echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+ done
 
-    sed -i "/^# CONFIG_PACKAGE_luci-app-weechat is not set/d" .config
-    sed -i "/^CONFIG_PACKAGE_luci-app-weechat=/d" .config
-    echo "# CONFIG_PACKAGE_luci-app-weechat is not set" >> .config
+ for pkg in iptables-zz-legacy ip6tables-zz-legacy iptables-legacy; do
+ sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/# CONFIG_PACKAGE_${pkg} is not set/" .config
+ grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
+ echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+ done
 
-    sed -i "/^# CONFIG_PACKAGE_kmod-r8125 is not set/d" .config
-    sed -i "/^CONFIG_PACKAGE_kmod-r8125=/d" .config
-    echo "CONFIG_PACKAGE_kmod-r8125=y" >> .config
+ sed -i "/^# CONFIG_PACKAGE_luci-app-weechat is not set/d" .config
+ sed -i "/^CONFIG_PACKAGE_luci-app-weechat=/d" .config
+ echo "# CONFIG_PACKAGE_luci-app-weechat is not set" >> .config
 
-    for pkg in kmod-r8169 kmod-r8169-any kmod-r8169-rss; do
-        sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/# CONFIG_PACKAGE_${pkg} is not set/" .config
-        grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
-          echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
-    done
+ sed -i "/^# CONFIG_PACKAGE_kmod-r8125 is not set/d" .config
+ sed -i "/^CONFIG_PACKAGE_kmod-r8125=/d" .config
+ echo "CONFIG_PACKAGE_kmod-r8125=y" >> .config
 
-    sed -i "/^# CONFIG_BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET is not set/d" .config
-    sed -i "/^CONFIG_BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET=/d" .config
-    echo "CONFIG_BUSYBOX_DEFAULT_FEATURE_SH_EXTRA_QUIET=y" >> .config
+ for pkg in kmod-r8169 kmod-r8169-any kmod-r8169-rss; do
+ sed -i "s/^CONFIG_PACKAGE_${pkg}=.*/# CONFIG_PACKAGE_${pkg} is not set/" .config
+ grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
+ echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+ done
 
-    local MISSING=0
-    for pkg in clashoo luci-app-clashoo kmod-inet-diag luci-app-amlogic luci-app-ttyd ttyd \
-               dockerd luci-app-dockerman openssh-sftp-server parted; do
-        grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || { echo "missing: $pkg"; MISSING=1; }
-    done
-    for opt in DOCKER_NET_MACVLAN DOCKER_STO_EXT4; do
-        grep -q "^CONFIG_${opt}=y" .config || { echo "missing: $opt"; MISSING=1; }
-    done
-    grep -q "^CONFIG_PACKAGE_kmod-r8125=y" .config || { echo "missing: kmod-r8125"; MISSING=1; }
-    grep -q "^# CONFIG_PACKAGE_kmod-r8169 is not set" .config || { echo "conflict: kmod-r8169 enabled"; MISSING=1; }
-    grep -q "^# CONFIG_PACKAGE_luci-app-weechat is not set" .config || { echo "conflict: luci-app-weechat enabled"; MISSING=1; }
-    [ $MISSING -eq 1 ] && exit 1
+ local MISSING=0
+ for pkg in clashoo luci-app-clashoo kmod-inet-diag luci-app-amlogic luci-app-ttyd ttyd \
+ dockerd luci-app-dockerman openssh-sftp-server parted kmod-hwmon-pwmfan; do
+ grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || { echo "missing: $pkg"; MISSING=1; }
+ done
+ for opt in DOCKER_NET_MACVLAN DOCKER_STO_EXT4; do
+ grep -q "^CONFIG_${opt}=y" .config || { echo "missing: $opt"; MISSING=1; }
+ done
+ grep -q "^CONFIG_PACKAGE_kmod-r8125=y" .config || { echo "missing: kmod-r8125"; MISSING=1; }
+ grep -q "^# CONFIG_PACKAGE_kmod-r8169 is not set" .config || { echo "conflict: kmod-r8169 enabled"; MISSING=1; }
+ grep -q "^# CONFIG_PACKAGE_luci-app-weechat is not set" .config || { echo "conflict: luci-app-weechat enabled"; MISSING=1; }
+ [ $MISSING -eq 1 ] && exit 1
 
-    for f in files/sbin/mountpoint files/etc/rc.local \
-             files/etc/init.d/rc.local files/etc/rc.d/S95rc.local \
-             files/etc/hotplug.d/net/99-led-netdev \
-             files/etc/docker/daemon.json files/etc/uci-defaults/99-custom \
-             files/etc/sysctl.d/99-r5s.conf \
-             package/base-files/files/etc/profile.d/apk-cheatsheet.sh; do
-        [ -e "$f" ] || { echo "missing: $f"; exit 1; }
-    done
+ for f in files/sbin/mountpoint files/etc/rc.local \
+ files/etc/init.d/rc.local files/etc/rc.d/S95rc.local \
+ files/etc/hotplug.d/net/99-led-netdev \
+ files/etc/docker/daemon.json files/etc/uci-defaults/99-custom \
+ files/etc/sysctl.d/99-r5s.conf \
+ package/base-files/files/etc/profile.d/apk-cheatsheet.sh; do
+ [ -e "$f" ] || { echo "missing: $f"; exit 1; }
+ done
 }
 
 case "$STAGE" in
-    pre)        pre_feeds ;;
-    post)       post_feeds ;;
-    config)     config_stage ;;
-    pre_build)  pre_build ;;
-    cache_restore)  cache_restore ;;
-    cache_save)     cache_save ;;
-    *)          echo "Usage: $0 {pre|post|config|pre_build|cache_restore|cache_save}"; exit 1 ;;
+ pre) pre_feeds ;;
+ post) post_feeds ;;
+ config) config_stage ;;
+ pre_build) pre_build ;;
+ cache_restore) cache_restore ;;
+ cache_save) cache_save ;;
+ *) echo "Usage: $0 {pre|post|config|pre_build|cache_restore|cache_save}"; exit 1 ;;
 esac
