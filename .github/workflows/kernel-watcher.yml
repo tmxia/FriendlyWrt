@@ -140,47 +140,85 @@ jobs:
       - name: Trigger R5S firmware, wait, then trigger kernel
         id: trigger_r5s
         if: needs.check.outputs.openwrt_changed == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          MAX_WAIT_SECONDS: "12600"
+          POLL_INTERVAL: "60"
+          API_FAIL_LIMIT: "10"
+          API_RETRY_INTERVAL: "30"
         run: |
           echo "Triggering build-r5s-openwrt.yml (kernel: ${{ needs.check.outputs.openwrt_version }})..."
+          TRIGGER_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           gh workflow run build-r5s-openwrt.yml \
             -f replace_existing=false \
             --repo "$GITHUB_REPOSITORY"
 
           RUN_ID=""
-          for i in 1 2 3 4 5 6 7 8 9 10; do
+          for i in $(seq 1 30); do
             sleep 10
             RUN_ID=$(gh run list \
               --repo "$GITHUB_REPOSITORY" \
               --workflow=build-r5s-openwrt.yml \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[0].databaseId // empty' 2>/dev/null || true)
+              --event=workflow_dispatch \
+              --limit 5 \
+              --json databaseId,createdAt \
+              --jq "[.[] | select(.createdAt >= \"$TRIGGER_TIME\")] | .[0].databaseId // empty" \
+              2>/dev/null || true)
             if [ -n "$RUN_ID" ]; then
               break
             fi
-            echo "waiting for firmware run to appear... (${i}/10)"
+            echo "waiting for firmware run to appear... (${i}/30)"
           done
 
           if [ -z "$RUN_ID" ]; then
-            echo "::error::Cannot locate firmware run id; aborting so records are NOT committed"
+            echo "::error::Cannot locate firmware run id after 300s; aborting so records are NOT committed"
             exit 1
           fi
           echo "Firmware run id: $RUN_ID"
 
           echo ""
           echo "===== waiting for firmware run to complete ====="
-          FIRMWARE_RESULT=0
-          gh run watch "$RUN_ID" \
-            --repo "$GITHUB_REPOSITORY" \
-            --exit-status \
-            --interval 60 > /tmp/fw_watch.log 2>&1 || FIRMWARE_RESULT=$?
-          tail -50 /tmp/fw_watch.log || true
+          START_TS=$(date +%s)
+          API_FAILS=0
+          FINAL_CONCLUSION=""
 
-          echo ""
-          echo "Firmware finished with exit code: $FIRMWARE_RESULT"
+          while :; do
+            ELAPSED=$(( $(date +%s) - START_TS ))
+            if [ "$ELAPSED" -gt "$MAX_WAIT_SECONDS" ]; then
+              echo "::error::Firmware run did not complete within ${MAX_WAIT_SECONDS}s"
+              gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+              exit 1
+            fi
 
-          if [ "$FIRMWARE_RESULT" -ne 0 ]; then
-            echo "::error::Firmware build did not succeed (exit=$FIRMWARE_RESULT); aborting so records are NOT committed"
+            STATUS_JSON=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --json status,conclusion 2>/dev/null || echo "")
+
+            if [ -z "$STATUS_JSON" ]; then
+              API_FAILS=$((API_FAILS + 1))
+              echo "[${ELAPSED}s] API query failed (${API_FAILS}/${API_FAIL_LIMIT}), retry in ${API_RETRY_INTERVAL}s"
+              if [ "$API_FAILS" -ge "$API_FAIL_LIMIT" ]; then
+                echo "::error::Too many consecutive API failures; giving up"
+                exit 1
+              fi
+              sleep "$API_RETRY_INTERVAL"
+              continue
+            fi
+
+            API_FAILS=0
+            STATUS=$(printf '%s' "$STATUS_JSON" | jq -r '.status // ""')
+            CONCLUSION=$(printf '%s' "$STATUS_JSON" | jq -r '.conclusion // ""')
+            echo "[${ELAPSED}s] status=$STATUS conclusion=${CONCLUSION:-<none>}"
+
+            if [ "$STATUS" = "completed" ]; then
+              FINAL_CONCLUSION="$CONCLUSION"
+              break
+            fi
+
+            sleep "$POLL_INTERVAL"
+          done
+
+          if [ "$FINAL_CONCLUSION" != "success" ]; then
+            echo "::error::Firmware build finished with conclusion=$FINAL_CONCLUSION; aborting so records are NOT committed"
+            gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null | tail -100 || true
             exit 1
           fi
 
