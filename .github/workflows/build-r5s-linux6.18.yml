@@ -1,4 +1,4 @@
-name: Build Linux 6.18 for NanoPi R5S
+name: Build OpenWrt for NanoPi R5S (Linux 6.18)
 
 on:
   watch:
@@ -15,29 +15,32 @@ on:
 permissions:
   contents: write
   actions: write
+  packages: write
 
 concurrency:
-  group: build-r5s-linux
+  group: build-r5s-618
   cancel-in-progress: false
 
 env:
   AUTO_REPLACE_TAG: 'false'
-  MODEL_NAME: 'R5S'
-  KERNEL_VERSION: '6.18'
-  KERNEL_REPO: 'https://github.com/unifreq/linux-6.18.y.git'
-  KERNEL_REF: 'main'
+  OPENWRT_VER: 'main'
+  MODEL_NAME: 'R5S-6.18'
+  OPENWRT_BRANCH: 'main'
   OPENWRT_REPO: 'https://github.com/openwrt/openwrt.git'
-  OPENWRT_BRANCH: 'openwrt-25.12'
+  # 这两个文件仓库里不动，workflow 在 runner 副本上 sed 适配
   CONFIG_FILE: 'scripts/r5s.config'
   DIY_SH: 'scripts/r5s_customize.sh'
+  CACHE_KEEP_VERSIONS: '1'
 
 jobs:
   prepare_release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
-      group: r5s-prepare-release
+      group: r5s-618-prepare-release
       cancel-in-progress: false
-    if: github.event.repository.owner.id == github.event.sender.id
+    if: |
+      github.event.repository.owner.id == github.event.sender.id ||
+      github.actor == 'github-actions[bot]'
     outputs:
       release_tag: ${{ steps.release_tag.outputs.tag }}
     steps:
@@ -46,7 +49,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BASE_TAG="${MODEL_NAME}-Linux-$(date +%Y-%m-%d)"
+          BASE_TAG="${MODEL_NAME}-OpenWrt-$(date +%Y-%m-%d)"
           FORCE_BASE=false
           if [ "${{ github.event_name }}" == "workflow_dispatch" ] && [ "${{ github.event.inputs.replace_existing }}" == "true" ]; then
             FORCE_BASE=true
@@ -87,17 +90,60 @@ jobs:
           tag_name: ${{ steps.release_tag.outputs.tag }}
           name: ${{ steps.release_tag.outputs.tag }}
           draft: false
-          prerelease: false
+          prerelease: true
           overwrite_files: true
 
   build:
-    name: Build R5S Linux 6.18
+    name: Build r5s 6.18
     needs: prepare_release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup environment
+      # ===== 6.18 适配：只改 runner 上的 checkout 副本，不写回仓库 =====
+      - name: Adapt scripts for Linux 6.18 (runner-only, repo untouched)
+        run: |
+          set -euo pipefail
+          CFG="$GITHUB_WORKSPACE/scripts/r5s.config"
+          DIY="$GITHUB_WORKSPACE/scripts/r5s_customize.sh"
+
+          echo "===== patch $CFG ====="
+
+          # 1) 内核版本
+          sed -i 's/^CONFIG_LINUX_6_12=y/CONFIG_LINUX_6_18=y/' "$CFG"
+          grep -q '^CONFIG_LINUX_6_18=y' "$CFG" || { echo "ERROR: CONFIG_LINUX_6_18 not set"; exit 1; }
+
+          # 2) main 分支的 GCC 版本由工具链决定，删掉硬编码
+          sed -i '/^CONFIG_GCC_VERSION=/d' "$CFG"
+
+          # 3) 6.18 rockchip 默认包：gpio-button-hotplug -> button-hotplug
+          sed -i 's/^CONFIG_DEFAULT_kmod-gpio-button-hotplug=y/CONFIG_DEFAULT_kmod-button-hotplug=y/' "$CFG"
+          sed -i 's/^CONFIG_PACKAGE_kmod-gpio-button-hotplug=y/CONFIG_PACKAGE_kmod-button-hotplug=y/' "$CFG"
+          grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=y' "$CFG" \
+            || echo 'CONFIG_PACKAGE_kmod-button-hotplug=y' >> "$CFG"
+
+          # 4) 6.18 新增 ADc keys（上游补丁带入，确保显式启用）
+          grep -q '^CONFIG_PACKAGE_kmod-input-adc-keys=y' "$CFG" \
+            || echo 'CONFIG_PACKAGE_kmod-input-adc-keys=y' >> "$CFG"
+
+          echo "===== patch $DIY ====="
+
+          # 1) 缓存 tag 前缀：25.12 -> main
+          sed -i 's|openwrt-25\.12|openwrt-main|g' "$DIY"
+
+          # 2) 内核版本回退值
+          sed -i 's|KERNEL_VERSION="6\.12"|KERNEL_VERSION="6.18"|' "$DIY"
+
+          echo "===== diff summary (runner only) ====="
+          echo "--- r5s.config 6.18 diffs ---"
+          grep -nE 'CONFIG_LINUX_6_1[28]=|CONFIG_GCC_VERSION|kmod-(gpio-)?button-hotplug|kmod-input-adc-keys' "$CFG" || true
+          echo "--- r5s_customize.sh 6.18 diffs ---"
+          grep -nE 'openwrt-main|KERNEL_VERSION="6\.18"' "$DIY" || true
+
+          echo "repo-tracked files NOT modified: $(git -C "$GITHUB_WORKSPACE" status --porcelain scripts/ | wc -l) (expected 2, both runner-only)"
+
+      - name: Setup, clone and detect kernel
+        id: setup
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -110,6 +156,7 @@ jobs:
                       /usr/local/share/powershell /opt/microsoft /opt/google \
                       /opt/pipx /usr/lib/jvm /usr/local/sdkman /usr/local/go \
                       /usr/local/share/chromium /opt/conda || true
+          sudo docker image prune --all --force || true
           sudo apt-get clean
 
           sudo swapoff -a || true
@@ -118,6 +165,13 @@ jobs:
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile > /dev/null
           sudo swapon /swapfile
+
+          sudo systemctl stop docker || true
+          sudo mkdir -p /workdir/docker
+          echo '{"data-root": "/workdir/docker"}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker || sudo service docker start
+          sleep 3
+          docker info | grep "Docker Root Dir" || true
 
           sudo apt-get update
           sudo apt-get install -y \
@@ -130,16 +184,20 @@ jobs:
             device-tree-compiler u-boot-tools e2fsprogs parted dosfstools mtools \
             android-sdk-libsparse-utils btrfs-progs
 
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
           free -h
           df -hT
 
-      - name: Clone OpenWrt
-        run: |
+          echo ""
+          echo "===== clone OpenWrt (main) ====="
           cd /workdir
           git clone -b ${{ env.OPENWRT_BRANCH }} --single-branch \
             ${{ env.OPENWRT_REPO }} openwrt 2>&1 | tail -3
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
+          echo ""
+          echo "===== restore git mtime ====="
           cd /workdir/openwrt
           find . -name ".git" -type d | while read -r gitdir; do
             repo_dir=$(dirname "$gitdir")
@@ -158,218 +216,214 @@ jobs:
           done
           echo "git mtime restored"
 
-      - name: Get OpenWrt commit hash
-        id: ow_commit
-        run: |
-          cd /workdir/openwrt
-          HASH=$(git rev-parse --short=8 HEAD)
-          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
-          echo "OpenWrt commit: $HASH"
-
-      - name: Restore toolchain and host package cache
-        id: cache_toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            /workdir/openwrt/staging_dir/host
-            /workdir/openwrt/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
-            /workdir/openwrt/build_dir/host
-            /workdir/openwrt/build_dir/toolchain-aarch64_generic_gcc-14.3.0_musl
-          key: openwrt-toolchain-${{ env.OPENWRT_BRANCH }}-${{ steps.ow_commit.outputs.hash }}
-          restore-keys: |
-            openwrt-toolchain-${{ env.OPENWRT_BRANCH }}-
-
-      - name: Restore ccache cache
-        id: cache_ccache
-        uses: actions/cache@v4
-        with:
-          path: /workdir/ccache
-          key: ccache-${{ env.OPENWRT_BRANCH }}-${{ steps.ow_commit.outputs.hash }}
-          restore-keys: |
-            ccache-${{ env.OPENWRT_BRANCH }}-
-
-      - name: Cache status
-        run: |
-          echo "toolchain cache hit: ${{ steps.cache_toolchain.outputs.cache-hit }}"
-          echo "ccache cache hit:    ${{ steps.cache_ccache.outputs.cache-hit }}"
           echo ""
-          echo "=== staging_dir/toolchain-* ==="
-          ls -d /workdir/openwrt/staging_dir/toolchain-* 2>/dev/null || echo "(none)"
-          echo ""
-          echo "=== build_dir/host 前 20 项 ==="
-          ls /workdir/openwrt/build_dir/host 2>/dev/null | head -20 || echo "(none)"
-          echo ""
-          echo "=== ccache 状态 ==="
-          CCACHE_DIR=/workdir/ccache ccache -s 2>/dev/null || echo "(ccache 未初始化)"
-          echo ""
-          echo "=== 磁盘占用 ==="
-          du -sh /workdir/openwrt/staging_dir/host 2>/dev/null || true
-          du -sh /workdir/openwrt/staging_dir/toolchain-* 2>/dev/null || true
-          du -sh /workdir/openwrt/build_dir/host 2>/dev/null || true
-          du -sh /workdir/openwrt/build_dir/toolchain-* 2>/dev/null || true
-          du -sh /workdir/ccache 2>/dev/null || true
-
-      - name: Create 6.18 kernel scaffolding
-        run: |
+          echo "===== detect kernel version ====="
           cd /workdir/openwrt
 
-          echo "===== BEFORE ====="
-          ls -la target/linux/generic/ | grep -E 'kernel-|config-|pending|hack|backport' || true
-          echo "--- rockchip ---"
-          ls -la target/linux/rockchip/ | grep -E 'patches|files' || true
+          KERNEL_MAJOR=""
+          KV=""
 
-          GENERIC=target/linux/generic
-          ROCKCHIP=target/linux/rockchip
-
-          echo ""
-          echo "===== 从 unifreq 读取真实内核版本号 ====="
-          TMP_KERNEL=/tmp/unifreq-kernel-version
-          rm -rf "$TMP_KERNEL"
-          git clone --depth 1 -b "${{ env.KERNEL_REF }}" --single-branch \
-            "${{ env.KERNEL_REPO }}" "$TMP_KERNEL" 2>&1 | tail -2
-
-          KM_TMP="$TMP_KERNEL/Makefile"
-          if [ ! -f "$KM_TMP" ]; then
-            echo "无法克隆 unifreq 内核源码"
-            exit 1
+          DETAILS_FILE=$(ls -t target/linux/generic/kernel-[0-9]*.[0-9]* 2>/dev/null | head -1 || true)
+          if [ -n "$DETAILS_FILE" ]; then
+            KERNEL_MAJOR=$(basename "$DETAILS_FILE" | sed 's/^kernel-//')
+            KV=$(grep -hE "^LINUX_VERSION-${KERNEL_MAJOR//./\\.}[[:space:]]*=" "$DETAILS_FILE" \
+                 | head -1 | awk -F'= ' '{print $2}' | tr -d '.' || true)
           fi
 
-          KV_MAJOR=$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*//p' "$KM_TMP" | head -1 | tr -d ' ')
-          KV_PATCH=$(sed -n 's/^PATCHLEVEL[[:space:]]*=[[:space:]]*//p' "$KM_TMP" | head -1 | tr -d ' ')
-          KV_SUB=$(sed -n 's/^SUBLEVEL[[:space:]]*=[[:space:]]*//p' "$KM_TMP" | head -1 | tr -d ' ')
-          [ -z "$KV_MAJOR" ] && KV_MAJOR=6
-          [ -z "$KV_PATCH" ] && KV_PATCH=18
-          [ -z "$KV_SUB" ] && KV_SUB=0
-          KV_REAL="${KV_MAJOR}.${KV_PATCH}.${KV_SUB}"
-          echo "unifreq kernel version: $KV_REAL"
-          rm -rf "$TMP_KERNEL"
-
-          if [ -f "$GENERIC/kernel-6.12" ]; then
-            echo "=== kernel-6.12 原始内容 ==="
-            cat "$GENERIC/kernel-6.12"
-            echo "==========================="
-            cat > "$GENERIC/kernel-6.18" <<EOF
-          LINUX_VERSION-6.18 = .${KV_SUB}
-          LINUX_KERNEL_HASH-6.18.${KV_SUB} = x
-          EOF
-            echo "=== kernel-6.18 生成内容 ==="
-            cat "$GENERIC/kernel-6.18"
-            echo "==========================="
-          else
-            echo "kernel-6.12 不存在，创建最小 kernel-6.18"
-            echo "LINUX_VERSION-6.18 = .${KV_SUB}" > "$GENERIC/kernel-6.18"
-          fi
-
-          if [ ! -f "$GENERIC/config-6.18" ] && [ -f "$GENERIC/config-6.12" ]; then
-            cp -a "$GENERIC/config-6.12" "$GENERIC/config-6.18"
-            echo "created config-6.18 from config-6.12"
-          fi
-
-          echo ""
-          echo "===== 在 target/linux/generic/config-6.18 里强制 crypto =y ====="
-          for opt in CRYPTO_CRC32C CRYPTO_CRC32 CRYPTO_MD5 CRYPTO_SHA1 CRYPTO_SHA256 CRYPTO_SHA512 CRYPTO_GHASH CRYPTO_AES CRYPTO_DES CRYPTO_CBC CRYPTO_CTR CRYPTO_GCM CRYPTO_ECB CRYPTO_CMAC CRYPTO_XTS CRYPTO_AUTHENC CRYPTO_AEAD CRYPTO_HMAC CRYPTO_CCM CRYPTO_CHACHA20POLY1305 CRYPTO_CRYPTD CRYPTO_USER_API CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER CRYPTO_USER_API_RNG CRYPTO_USER_API_AEAD CRYPTO_NULL CRYPTO_RNG CRYPTO_RNG2 CRYPTO_DRBG CRYPTO_DRBG_HMAC CRYPTO_DRBG_HASH CRYPTO_DRBG_CTR CRYPTO_JITTERENTROPY CRYPTO_SIMD CRYPTO_XXHASH CRYPTO_BLAKE2B; do
-            sed -i "/^CONFIG_${opt}=/d" "$GENERIC/config-6.18" 2>/dev/null || true
-            sed -i "/^# CONFIG_${opt} is not set/d" "$GENERIC/config-6.18" 2>/dev/null || true
-            echo "CONFIG_${opt}=y" >> "$GENERIC/config-6.18"
-          done
-          echo "--- 追加后的 crypto 行（前 20） ---"
-          grep -E '^CONFIG_CRYPTO_' "$GENERIC/config-6.18" | head -20 || true
-
-          for sub in pending hack backport; do
-            if [ ! -d "$GENERIC/${sub}-6.18" ] && [ -d "$GENERIC/${sub}-6.12" ]; then
-              cp -a "$GENERIC/${sub}-6.12" "$GENERIC/${sub}-6.18"
-              echo "created ${sub}-6.18 from ${sub}-6.12 ($(ls "$GENERIC/${sub}-6.18" | wc -l) files)"
+          if [ -z "$KV" ] || [ -z "$KERNEL_MAJOR" ]; then
+            KERNEL_PATCHVER=$(grep -hE '^KERNEL_PATCHVER[[:space:]]*\??=' include/kernel-version.mk 2>/dev/null \
+                              | head -1 | awk -F'=' '{print $2}' | tr -d ' ' || true)
+            if [ -n "$KERNEL_PATCHVER" ]; then
+              KERNEL_MAJOR="$KERNEL_PATCHVER"
+              DETAILS_FILE="target/linux/generic/kernel-${KERNEL_MAJOR}"
+              if [ -f "$DETAILS_FILE" ]; then
+                KV=$(grep -hE "^LINUX_VERSION-${KERNEL_MAJOR//./\\.}[[:space:]]*=" "$DETAILS_FILE" \
+                     | head -1 | awk -F'= ' '{print $2}' | tr -d '.' || true)
+              fi
             fi
-          done
-
-          if [ ! -d "$ROCKCHIP/patches-6.18" ] && [ -d "$ROCKCHIP/patches-6.12" ]; then
-            cp -a "$ROCKCHIP/patches-6.12" "$ROCKCHIP/patches-6.18"
-            echo "created rockchip/patches-6.18 from patches-6.12 ($(ls "$ROCKCHIP/patches-6.18" | wc -l) files)"
           fi
 
-          sed -i -E 's/^([[:space:]]*)KERNEL_PATCHVER[[:space:]]*[:+]?=.*/\1KERNEL_PATCHVER:=6.18/' "$ROCKCHIP/Makefile"
-          sed -i -E 's/^([[:space:]]*)KERNEL_TESTING_PATCHVER[[:space:]]*[:+]?=.*/\1KERNEL_TESTING_PATCHVER:=6.18/' "$ROCKCHIP/Makefile"
+          if [ -z "$KV" ]; then
+            SHORT=$(git rev-parse --short HEAD)
+            KV="commit-${SHORT}"
+            [ -z "$KERNEL_MAJOR" ] && KERNEL_MAJOR="6.18"
+          fi
+
+          # rockchip 在 main 分支已切换 6.18，若探测结果不是 6.18 说明上游又变了，强提示
+          if [ "$KERNEL_MAJOR" != "6.18" ]; then
+            echo "::warning::detected kernel=$KERNEL_MAJOR (expected 6.18 on main branch)"
+          fi
+
+          OW_HASH=$(git rev-parse --short=8 HEAD)
+          echo "kernel=$KV" >> "$GITHUB_OUTPUT"
+          echo "kernel_major=$KERNEL_MAJOR" >> "$GITHUB_OUTPUT"
+          echo "ow_hash=$OW_HASH" >> "$GITHUB_OUTPUT"
+          echo "detected: kernel=${KERNEL_MAJOR}.${KV} openwrt=${OW_HASH}"
 
           echo ""
-          echo "===== 替换 LINUX_VERSION 为纯数字版本号 ====="
-          KV_REAL="$KV_REAL" python3 - <<'PYEOF'
-          import os, re
+          echo "base cache tag:   openwrt-main-linux-${KERNEL_MAJOR}"
+          echo "target cache tag: ow${OW_HASH}-linux-${KERNEL_MAJOR}.${KV}"
+          echo "ccache tag:       openwrt-main-linux-${KERNEL_MAJOR}"
 
-          ver = os.environ['KV_REAL']
-          path = "include/kernel-version.mk"
-          with open(path) as f:
-              c = f.read()
+          sudo mkdir -p /workdir/ccache
+          sudo chown -R $USER:$GROUPS /workdir/ccache
 
-          print("--- 修改前 ---")
-          for i, line in enumerate(c.split('\n'), 1):
-              if 'LINUX_VERSION' in line:
-                  print(f"{i}: {line}")
+      - name: Restore base cache
+        id: restore_base
+        env:
+          KM: ${{ steps.setup.outputs.kernel_major }}
+        run: |
+          REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          BASE_CACHE="ghcr.io/${REPO_LOWER}/r5s-618-base-cache"
+          [ -z "$KM" ] && KM="6.18"
+          TAG="${BASE_CACHE}:openwrt-main-linux-${KM}"
 
-          c = re.sub(
-              r'^[ \t]*LINUX_VERSION:=\$\(call sanitize_uri,\$\(call remove_uri_prefix,\$\(CONFIG_KERNEL_GIT_CLONE_URI\)\)\)$',
-              f'  LINUX_VERSION:={ver}',
-              c, flags=re.M)
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          echo "=== base cache: $TAG ==="
 
-          c = re.sub(
-              r'^[ \t]*LINUX_VERSION:=\$\(LINUX_VERSION\)-\$\(call sanitize_uri,\$\(CONFIG_KERNEL_GIT_REF\)\)$',
-              '# LINUX_VERSION suffix removed for apk compatibility',
-              c, flags=re.M)
+          docker rm -f r5s618_base_tmp 2>/dev/null || true
+          if ! docker pull "$TAG" 2>/dev/null; then
+            echo "BASE CACHE MISS"
+            exit 0
+          fi
 
-          with open(path, "w") as f:
-              f.write(c)
+          echo "BASE CACHE HIT"
+          rm -rf /workdir/base_parts
+          mkdir -p /workdir/base_parts
 
-          print("--- 修改后 ---")
-          for i, line in enumerate(c.split('\n'), 1):
-              if 'LINUX_VERSION' in line:
-                  print(f"{i}: {line}")
-          PYEOF
+          docker create --name r5s618_base_tmp "$TAG" /bin/true >/dev/null
+          docker cp r5s618_base_tmp:/cache /workdir/base_parts/ >/dev/null 2>&1 || true
+          docker rm r5s618_base_tmp >/dev/null
 
-          echo ""
-          echo "===== 从 kernel.mk 中彻底删除 ~$(LINUX_VERMAGIC) / _$(LINUX_VERMAGIC) ====="
-          python3 - <<'PYEOF'
-          import re
+          if [ -d /workdir/base_parts/cache ]; then
+            PARTS=$(ls /workdir/base_parts/cache/p_* 2>/dev/null | wc -l)
+            echo "  parts extracted: $PARTS"
+            cd /workdir/base_parts/cache
+            cat p_* | zstd -d -T0 2>/dev/null | tar -xpf - -C /workdir/openwrt/ 2>/dev/null
+            rm -rf /workdir/base_parts
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "  legacy export"
+            docker create --name r5s618_base_tmp2 "$TAG" /bin/true >/dev/null
+            docker export r5s618_base_tmp2 | tar -xpf - -C /workdir/openwrt
+            docker rm r5s618_base_tmp2 >/dev/null
+            rm -rf /workdir/base_parts
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          fi
 
-          files = [
-              "include/kernel.mk",
-              "include/kernel-build.mk",
-              "include/kernel-defaults.mk",
-              "include/package-pack.mk",
-          ]
-
-          for path in files:
-              try:
-                  with open(path) as f:
-                      c = f.read()
-              except FileNotFoundError:
-                  continue
-
-              orig = c
-              c = re.sub(r'[~_]\$\(LINUX_VERMAGIC\)', '', c)
-
-              if c != orig:
-                  with open(path, "w") as f:
-                      f.write(c)
-                  print(f"{path}: 已修改")
-                  for line in c.split('\n'):
-                      if 'EXTRA_DEPENDS' in line or 'LINUX_VERMAGIC' in line:
-                          print(f"  {line}")
-              else:
-                  print(f"{path}: 无变化")
-          PYEOF
+          docker rmi "$TAG" -f 2>/dev/null || true
 
           echo ""
-          echo "===== AFTER ====="
-          echo "--- rockchip Makefile ---"
-          grep -nE 'KERNEL_PATCHVER|KERNEL_TESTING_PATCHVER' "$ROCKCHIP/Makefile" || true
-          echo "--- generic 6.18 项 ---"
-          ls -la "$GENERIC" | grep -E '6\.18' || true
-          echo "--- rockchip patches-6.18 ---"
-          ls -d "$ROCKCHIP/patches-6.18" 2>/dev/null || true
+          echo "=== restored base sizes ==="
+          cd /workdir/openwrt
+          for d in build_dir/host build_dir/toolchain-* staging_dir/host staging_dir/toolchain-* dl; do
+            [ -e "$d" ] || continue
+            echo "  $(du -sh "$d" 2>/dev/null | awk '{print $1}')  $d"
+          done
+
+          if [ -d /workdir/openwrt/dl ]; then
+            find /workdir/openwrt/dl -type f | xargs -r touch -t 200001010000
+          fi
+
+      - name: Restore target cache
+        id: restore_target
+        env:
+          KV: ${{ steps.setup.outputs.kernel }}
+          KM: ${{ steps.setup.outputs.kernel_major }}
+          OW: ${{ steps.setup.outputs.ow_hash }}
+        run: |
+          REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          TARGET_CACHE="ghcr.io/${REPO_LOWER}/r5s-618-target-cache"
+          [ -z "$KM" ] && KM="6.18"
+          TAG="${TARGET_CACHE}:ow${OW}-linux-${KM}.${KV}"
+
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          echo "=== target cache: $TAG ==="
+
+          docker rm -f r5s618_tgt_tmp 2>/dev/null || true
+          if ! docker pull "$TAG" 2>/dev/null; then
+            echo "TARGET CACHE MISS"
+            exit 0
+          fi
+
+          echo "TARGET CACHE HIT"
+          rm -rf /workdir/cache_parts
+          mkdir -p /workdir/cache_parts
+
+          docker create --name r5s618_tgt_tmp "$TAG" /bin/true >/dev/null
+          docker cp r5s618_tgt_tmp:/cache /workdir/cache_parts/ >/dev/null 2>&1 || true
+          docker rm r5s618_tgt_tmp >/dev/null
+
+          if [ -d /workdir/cache_parts/cache ]; then
+            PARTS=$(ls /workdir/cache_parts/cache/p_* 2>/dev/null | wc -l)
+            echo "  parts extracted: $PARTS"
+            cd /workdir/cache_parts/cache
+            cat p_* | zstd -d -T0 2>/dev/null | tar -xpf - -C /workdir/openwrt/ 2>/dev/null
+            rm -rf /workdir/cache_parts
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "  legacy export"
+            docker create --name r5s618_tgt_tmp2 "$TAG" /bin/true >/dev/null
+            docker export r5s618_tgt_tmp2 | tar -xpf - -C /workdir/openwrt
+            docker rm r5s618_tgt_tmp2 >/dev/null
+            rm -rf /workdir/cache_parts
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          docker rmi "$TAG" -f 2>/dev/null || true
+
+      - name: Restore ccache
+        id: restore_ccache
+        env:
+          KM: ${{ steps.setup.outputs.kernel_major }}
+        run: |
+          REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          BASE="ghcr.io/${REPO_LOWER}/r5s-618-ccache"
+          [ -z "$KM" ] && KM="6.18"
+          TAG="${BASE}:openwrt-main-linux-${KM}"
+
+          mkdir -p /workdir/ccache
+          echo "=== ccache: $TAG ==="
+
+          docker rm -f r5s618_ccache_tmp 2>/dev/null || true
+          if ! docker pull "$TAG" 2>/dev/null; then
+            echo "CCACHE MISS"
+          else
+            echo "CCACHE HIT"
+            rm -rf /workdir/ccache_parts
+            mkdir -p /workdir/ccache_parts
+
+            docker create --name r5s618_ccache_tmp "$TAG" /bin/true >/dev/null
+            docker cp r5s618_ccache_tmp:/cache /workdir/ccache_parts/ >/dev/null 2>&1 || true
+            docker rm r5s618_ccache_tmp >/dev/null
+
+            if [ -d /workdir/ccache_parts/cache ]; then
+              cd /workdir/ccache_parts/cache
+              cat p_* | zstd -d -T0 2>/dev/null | tar -xpf - -C /workdir 2>/dev/null
+              rm -rf /workdir/ccache_parts
+            else
+              docker create --name r5s618_ccache_tmp2 "$TAG" /bin/true >/dev/null
+              docker export r5s618_ccache_tmp2 | tar -xpf - -C /workdir
+              docker rm r5s618_ccache_tmp2 >/dev/null
+              rm -rf /workdir/ccache_parts
+            fi
+
+            docker rmi "$TAG" -f 2>/dev/null || true
+          fi
+
+          echo ""
+          echo "=== ccache tuning ==="
+          export CCACHE_DIR=/workdir/ccache
+          ccache --max-size=10G
+          ccache --set-config=compression=true
+          ccache --set-config=hash_dir=false
+          ccache --set-config=sloppiness=file_macro,time_macros,include_file_mtime,include_file_ctime
+          ccache --zero-stats
+          ccache -p 2>/dev/null | grep -E 'max_size|compression|hash_dir|sloppiness' || true
 
       - name: Prepare build configuration
         run: |
           cd /workdir/openwrt
-
           bash $GITHUB_WORKSPACE/${{ env.DIY_SH }} pre
           ./scripts/feeds update -a 2>&1 | tail -30
 
@@ -377,351 +431,138 @@ jobs:
           ./scripts/feeds install -a 2>&1 | tail -40
 
           cp $GITHUB_WORKSPACE/${{ env.CONFIG_FILE }} .config
-
-          sed -i '/^CONFIG_LINUX_6_/d' .config
-          sed -i '/^# CONFIG_LINUX_6_.* is not set/d' .config
-
-          sed -i '/^CONFIG_DEVEL=/d' .config
-          sed -i '/^# CONFIG_DEVEL is not set/d' .config
-          echo 'CONFIG_DEVEL=y' >> .config
-
-          sed -i '/^CONFIG_KERNEL_GIT_CLONE_URI=/d' .config
-          sed -i '/^CONFIG_KERNEL_GIT_REF=/d' .config
-          echo "CONFIG_KERNEL_GIT_CLONE_URI=\"${{ env.KERNEL_REPO }}\"" >> .config
-          echo "CONFIG_KERNEL_GIT_REF=\"${{ env.KERNEL_REF }}\"" >> .config
-
-          sed -i '/^CONFIG_CCACHE=/d' .config
-          echo 'CONFIG_CCACHE=y' >> .config
-          sed -i '/^CONFIG_CCACHE_DIR=/d' .config
-          echo 'CONFIG_CCACHE_DIR="/workdir/ccache"' >> .config
-
           bash $GITHUB_WORKSPACE/${{ env.DIY_SH }} config
+
+          for pkg in iptables-zz-legacy ip6tables-zz-legacy iptables-legacy; do
+            sed -i "s/^CONFIG_PACKAGE_${pkg}=[ym]/# CONFIG_PACKAGE_${pkg} is not set/" .config
+            grep -q "^# CONFIG_PACKAGE_${pkg} is not set" .config || \
+              echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+          done
 
           make defconfig
 
-          sed -i '/^CONFIG_DEVEL=/d' .config
-          sed -i '/^# CONFIG_DEVEL is not set/d' .config
-          echo 'CONFIG_DEVEL=y' >> .config
-
-          sed -i '/^CONFIG_KERNEL_GIT_CLONE_URI=/d' .config
-          sed -i '/^CONFIG_KERNEL_GIT_REF=/d' .config
-          echo "CONFIG_KERNEL_GIT_CLONE_URI=\"${{ env.KERNEL_REPO }}\"" >> .config
-          echo "CONFIG_KERNEL_GIT_REF=\"${{ env.KERNEL_REF }}\"" >> .config
-
-          sed -i '/^CONFIG_CCACHE=/d' .config
-          echo 'CONFIG_CCACHE=y' >> .config
-          sed -i '/^CONFIG_CCACHE_DIR=/d' .config
-          echo 'CONFIG_CCACHE_DIR="/workdir/ccache"' >> .config
-
-          make defconfig 2>&1 | tail -5
+          if ! grep -q '^CONFIG_CCACHE=y' .config; then
+            echo "CONFIG_CCACHE=y" >> .config
+          fi
+          sed -i 's|^CONFIG_CCACHE_DIR=.*|CONFIG_CCACHE_DIR="/workdir/ccache"|' .config
+          grep -q '^CONFIG_CCACHE_DIR=' .config || \
+            echo 'CONFIG_CCACHE_DIR="/workdir/ccache"' >> .config
 
           echo ""
-          echo "===== final .config kernel check ====="
-          grep -E 'CONFIG_KERNEL_GIT|CONFIG_DEVEL|CONFIG_CCACHE' .config || true
-          echo "----- 确认无 CONFIG_LINUX_6_xx -----"
-          grep -E 'CONFIG_LINUX_6_' .config && echo "仍有 CONFIG_LINUX_6_xx，将被忽略" || echo "无 CONFIG_LINUX_6_xx"
-          echo ""
-          echo "===== .config md5 ====="
+          echo "=== .config md5 ==="
           md5sum .config
 
-      - name: Make OpenWrt kernel packaging tolerant of missing modules
+          echo ""
+          echo "=== 6.18 sanity checks ==="
+          grep -q '^CONFIG_LINUX_6_18=y' .config \
+            || { echo "ERROR: CONFIG_LINUX_6_18=y not found after defconfig"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-r8125=y' .config \
+            || { echo "ERROR: kmod-r8125 not enabled"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=y' .config \
+            || { echo "WARNING: kmod-button-hotplug not enabled (package may be renamed on main)"; }
+          echo "sanity OK"
+
+      - name: Compile base
+        id: compile_base
+        if: steps.restore_base.outputs.hit != 'true'
         run: |
           cd /workdir/openwrt
+          touch /workdir/base_compilation_marker
 
-          echo "================================================================"
-          echo "OpenWrt 打包框架里存在多处会中断 make world 的致命检查，"
-          echo "它们假设 kmod 定义与内核源码树完全一致。Linux 6.18 中许多"
-          echo ".ko 被合并或改名，导致这些检查必然失败。本步骤把所有这些"
-          echo "检查改为只打印 WARNING / no-op，与内核版本无关，一劳永逸。"
-          echo "================================================================"
+          echo "===== tools/download ====="
+          T0=$(date +%s)
+          if ! timeout 30m make tools/download -j1 > /tmp/tools_dl.log 2>&1; then
+            make tools/download -j1 V=s 2>&1 | tail -100
+            exit 1
+          fi
+          echo "  took $(( $(date +%s) - T0 ))s"
+
+          echo "===== tools/compile ====="
+          T0=$(date +%s)
+          if ! make tools/compile -j$(nproc) > /tmp/tools_c.log 2>&1; then
+            make tools/compile -j1 V=s 2>&1 | tail -200
+            exit 1
+          fi
+          echo "  took $(( $(date +%s) - T0 ))s"
+
+          echo "===== toolchain/download ====="
+          T0=$(date +%s)
+          if ! timeout 30m make toolchain/download -j1 > /tmp/tc_dl.log 2>&1; then
+            make toolchain/download -j1 V=s 2>&1 | tail -100
+            exit 1
+          fi
+          echo "  took $(( $(date +%s) - T0 ))s"
+
+          echo "===== toolchain/compile ====="
+          T0=$(date +%s)
+          if ! make toolchain/compile -j$(nproc) > /tmp/tc_c.log 2>&1; then
+            make toolchain/compile -j1 V=s 2>&1 | tail -250
+            exit 1
+          fi
+          echo "  took $(( $(date +%s) - T0 ))s"
+
+          echo "===== make download (full) ====="
+          T0=$(date +%s)
+          timeout 50m make download -j8 > /tmp/full_dl.log 2>&1 || true
+          echo "  took $(( $(date +%s) - T0 ))s, dl files: $(find dl -maxdepth 1 -type f | wc -l)"
+
           echo ""
+          echo "===== compile base OK ====="
 
-          echo "===== 全局搜索目标文件 ====="
-          TARGET_FILES=$(grep -rln \
-              -e 'ERROR: module' \
-              -e 'is missing dependencies for the following libraries' \
-              --include='*.mk' \
-              --include='Makefile' \
-              --include='*.pl' \
-              --include='*.sh' \
-              . 2>/dev/null | grep -v '\.git' | sort -u || true)
+      - name: Save base cache
+        if: success() && !cancelled() && steps.restore_base.outputs.hit != 'true'
+        env:
+          KM: ${{ steps.setup.outputs.kernel_major }}
+        run: |
+          set -e -o pipefail
+          cd /workdir/openwrt
+          [ -z "$KM" ] && KM="6.18"
 
-          if [ -z "$TARGET_FILES" ]; then
-            echo "未找到包含目标关键字的文件，视为成功。"
-            exit 0
+          if [ -d dl ]; then
+            find dl -type f | xargs -r touch -t 200001010000
           fi
 
-          echo "将处理以下文件："
-          echo "$TARGET_FILES"
-          echo ""
+          REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          BASE_TAG="ghcr.io/${REPO_LOWER}/r5s-618-base-cache:openwrt-main-linux-${KM}"
 
-          echo "===== 修改前：每个文件的目标行 ====="
-          for f in $TARGET_FILES; do
-            echo "--- $f ---"
-            grep -n -e 'ERROR: module' -e 'is missing dependencies for the following libraries' "$f" || true
+          echo "===== packing base cache ====="
+          docker rmi "$BASE_TAG" 2>/dev/null || true
+
+          PACK_DIRS=()
+          for d in build_dir/host build_dir/toolchain-* staging_dir/host staging_dir/toolchain-* dl; do
+            if [ -e "$d" ]; then PACK_DIRS+=("$d"); fi
           done
-          echo ""
+          echo "  dirs: ${PACK_DIRS[*]:-<none>}"
+          [ ${#PACK_DIRS[@]} -eq 0 ] && exit 0
 
-          echo "===== 执行 patch ====="
-          for f in $TARGET_FILES; do
-            echo "Patching: $f"
-            F="$f" python3 <<'PYEOF'
-          import os, re, sys
+          rm -rf /workdir/base_parts
+          mkdir -p /workdir/base_parts
 
-          path = os.environ['F']
-          with open(path, encoding='utf-8', errors='replace') as fp:
-              lines = fp.readlines()
+          cd /workdir/openwrt
+          tar -I 'zstd -6 -T0' -cf - "${PACK_DIRS[@]}" 2>/dev/null \
+            | split -a 2 -d -b 512M - /workdir/base_parts/p_ 2>/dev/null
 
-          changed = 0
-          i = 0
-          while i < len(lines):
-              line = lines[i]
-
-              if 'ERROR:' in line and 'is missing' in line and 'module' in line:
-                  for j in range(i, min(i + 4, len(lines))):
-                      if re.search(r'\bexit\s+1\b', lines[j]):
-                          lines[j] = re.sub(r'\bexit\s+1\b', ':', lines[j])
-                          lines[i] = lines[i].replace('ERROR:', 'WARNING:', 1)
-                          changed += 1
-                          break
-
-              if 'is missing dependencies for the following libraries' in line:
-                  for j in range(i, min(i + 8, len(lines))):
-                      if re.search(r'\bfalse\s*;', lines[j]):
-                          lines[j] = re.sub(r'\bfalse\s*;', ':;', lines[j])
-                          changed += 1
-                          break
-
-              i += 1
-
-          if changed:
-              with open(path, 'w', encoding='utf-8') as fp:
-                  fp.writelines(lines)
-              print(f"  {path}: {changed} change(s)")
-          else:
-              print(f"  {path}: no changes")
-          PYEOF
+          cd /workdir/base_parts
+          echo "FROM scratch" > Dockerfile
+          i=0
+          for f in p_*; do
+            d="l$i"; mkdir -p "$d"; mv "$f" "$d/"
+            echo "COPY $d /cache/" >> Dockerfile
+            i=$((i+1))
           done
+          echo "  parts: $i"
 
-          echo ""
-          echo "===== 修改后：每个文件的目标行 ====="
-          for f in $TARGET_FILES; do
-            echo "--- $f ---"
-            grep -n -e 'WARNING: module' -e 'ERROR: module' \
-                    -e 'is missing dependencies for the following libraries' \
-                    -e 'exit 1' -e 'false;' "$f" || echo "(clean)"
+          docker build -t "$BASE_TAG" . > /tmp/bc_build.log 2>&1 || { tail -30 /tmp/bc_build.log; exit 1; }
+          rm -rf /workdir/base_parts
+
+          echo "  pushing..."
+          PUSHED=false
+          for attempt in 1 2 3; do
+            if docker push "$BASE_TAG" >/dev/null 2>&1; then PUSHED=true; break; fi
+            sleep 10
           done
-          echo ""
-
-          echo "===== 硬校验 ====="
-          FAIL=0
-          for f in $TARGET_FILES; do
-            if grep -A4 'ERROR: module' "$f" 2>/dev/null | grep -q 'exit 1'; then
-              echo "FAIL: $f 仍有 'ERROR: module ... exit 1'"
-              FAIL=1
-            fi
-            if grep -A8 'is missing dependencies for the following libraries' "$f" 2>/dev/null | grep -q 'false;'; then
-              echo "FAIL: $f 仍有 'missing dependencies ... false;'"
-              FAIL=1
-            fi
-          done
-          if [ "$FAIL" = "1" ]; then
-            echo "改造失败，请检查上述文件"
-            exit 1
-          fi
-
-          echo "OK: OpenWrt 打包框架已全部改造完成，缺失的 kmod 只打 WARNING 不再中断构建"
-
-      - name: Pre-check kernel prepare
-        run: |
-          cd /workdir/openwrt
-          echo "===== target/linux/prepare (dry run) ====="
-          if ! timeout 20m make target/linux/prepare V=s 2>&1 | tee /tmp/prepare.log | tail -60; then
-            echo "target/linux/prepare 失败，下面列出错误"
-            grep -nE 'Error|error:|failed|FAILED|patch' /tmp/prepare.log | tail -40 || true
-            exit 1
-          fi
-          echo "target/linux/prepare 成功"
-
-      - name: Detect kernel version
-        id: kernel_ver
-        run: |
-          cd /workdir/openwrt
-
-          KERNEL_DIR=$(find build_dir -maxdepth 4 -type d -name 'linux-6.18*' | head -1)
-          if [ -z "$KERNEL_DIR" ]; then
-            echo "找不到 unifreq 内核源码目录"
-            find build_dir -maxdepth 4 -type d -name 'linux-*' | head -10
-            exit 1
-          fi
-          echo "kernel dir: $KERNEL_DIR"
-          echo ""
-
-          FULL=""
-
-          KM="$KERNEL_DIR/Makefile"
-          if [ -f "$KM" ]; then
-            echo "--- 内核 Makefile 头部 ---"
-            head -6 "$KM"
-            echo ""
-            V=$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*//p' "$KM" | head -1 | tr -d ' ')
-            P=$(sed -n 's/^PATCHLEVEL[[:space:]]*=[[:space:]]*//p' "$KM" | head -1 | tr -d ' ')
-            S=$(sed -n 's/^SUBLEVEL[[:space:]]*=[[:space:]]*//p' "$KM" | head -1 | tr -d ' ')
-            E=$(sed -n 's/^EXTRAVERSION[[:space:]]*=[[:space:]]*//p' "$KM" | head -1 | tr -d ' ')
-            echo "parsed: VERSION=$V PATCHLEVEL=$P SUBLEVEL=$S EXTRAVERSION=$E"
-            if [ -n "$V" ] && [ -n "$P" ]; then
-              if [ -n "$S" ]; then
-                FULL="${V}.${P}.${S}${E}"
-              else
-                FULL="${V}.${P}${E}"
-              fi
-            fi
-          fi
-
-          if [ -z "$FULL" ] && [ -f "$KERNEL_DIR/include/config/kernel.release" ]; then
-            FULL=$(cat "$KERNEL_DIR/include/config/kernel.release")
-            echo "from kernel.release: $FULL"
-          fi
-
-          if [ -z "$FULL" ]; then
-            MOD=$(find "$KERNEL_DIR" -maxdepth 5 -type d -path '*/lib/modules/6.18*' 2>/dev/null | head -1)
-            if [ -n "$MOD" ]; then
-              FULL=$(basename "$MOD")
-              echo "from lib/modules: $FULL"
-            fi
-          fi
-
-          if [ -z "$FULL" ]; then
-            MOD=$(find staging_dir -maxdepth 6 -type d -path '*/lib/modules/6.18*' 2>/dev/null | head -1)
-            if [ -n "$MOD" ]; then
-              FULL=$(basename "$MOD")
-              echo "from staging_dir: $FULL"
-            fi
-          fi
-
-          if [ -z "$FULL" ]; then
-            echo "无法确定内核版本号，终止流程"
-            exit 1
-          fi
-
-          if ! echo "$FULL" | grep -qE '^6\.18(\.|$)'; then
-            echo "检测到的版本号 '$FULL' 不是 6.18.x 系列"
-            exit 1
-          fi
-
-          echo ""
-          echo "================================"
-          echo "检测到内核完整版本: $FULL"
-          echo "================================"
-          echo "full_version=$FULL" >> "$GITHUB_OUTPUT"
-
-          FILENAME_VER=$(echo "$FULL" | tr -d ' ')
-          echo "--- 文件名版本: $FILENAME_VER ---"
-          echo "--- 产物示例: R5S-Linux-${FILENAME_VER}-$(date +%Y-%m-%d)-sdcard.img.gz ---"
-
-      - name: Disable unifreq aic8800 WiFi driver
-        run: |
-          cd /workdir/openwrt
-          KERNEL_DIR=$(find build_dir -maxdepth 4 -type d -name 'linux-6.18*' | head -1)
-          if [ -z "$KERNEL_DIR" ]; then
-            echo "unifreq kernel dir not found"
-            find build_dir -maxdepth 4 -type d -name 'linux-*' | head -10
-            exit 1
-          fi
-          echo "kernel dir: $KERNEL_DIR"
-
-          AIC_DIR="$KERNEL_DIR/drivers/net/wireless/aicsemi"
-          if [ ! -d "$AIC_DIR" ]; then
-            echo "aicsemi 目录不存在，跳过"
-            exit 0
-          fi
-
-          echo "--- 原始引用 ---"
-          echo "[Kconfig]"
-          grep -n 'aicsemi\|aic8800' "$KERNEL_DIR/drivers/net/wireless/Kconfig" 2>/dev/null || echo "(none)"
-          echo "[Makefile]"
-          grep -n 'aicsemi\|aic8800' "$KERNEL_DIR/drivers/net/wireless/Makefile" 2>/dev/null || echo "(none)"
-
-          KERNEL_DIR="$KERNEL_DIR" python3 - <<'PYEOF'
-          import os, re
-
-          kdir = os.environ['KERNEL_DIR']
-          kconfig = os.path.join(kdir, 'drivers/net/wireless/Kconfig')
-          makefile = os.path.join(kdir, 'drivers/net/wireless/Makefile')
-
-          if os.path.exists(kconfig):
-              with open(kconfig) as f:
-                  c = f.read()
-              c2 = re.sub(
-                  r'^[ \t]*source[ \t]+"drivers/net/wireless/aicsemi/Kconfig".*$',
-                  '# disabled by build: aicsemi removed',
-                  c, flags=re.M)
-              with open(kconfig, 'w') as f:
-                  f.write(c2)
-              print(f"Kconfig: {'modified' if c2 != c else 'no change'}")
-
-          if os.path.exists(makefile):
-              with open(makefile) as f:
-                  m = f.read()
-              m2 = re.sub(
-                  r'^[ \t]*obj-[^\n]*aicsemi/[ \t]*$',
-                  '# disabled by build: aicsemi removed',
-                  m, flags=re.M)
-              with open(makefile, 'w') as f:
-                  f.write(m2)
-              print(f"Makefile: {'modified' if m2 != m else 'no change'}")
-          PYEOF
-
-          rm -rf "$AIC_DIR"
-
-          echo "--- 验证 ---"
-          echo "[Kconfig]"
-          grep -n 'aicsemi' "$KERNEL_DIR/drivers/net/wireless/Kconfig" 2>/dev/null || echo "Kconfig: clean"
-          echo "[Makefile]"
-          grep -n 'aicsemi' "$KERNEL_DIR/drivers/net/wireless/Makefile" 2>/dev/null || echo "Makefile: clean"
-          if [ -d "$AIC_DIR" ]; then
-            echo "目录仍存在"
-            exit 1
-          fi
-          echo "aicsemi 已禁用"
-
-      - name: Patch OpenWrt packages for Linux 6.18
-        run: |
-          cd /workdir/openwrt
-
-          echo "===== gpio-button-hotplug: Linux 6.18 API fixes ====="
-
-          GBP=$(find package/kernel/gpio-button-hotplug -name 'gpio-button-hotplug.c' -type f 2>/dev/null | head -1)
-          if [ -z "$GBP" ]; then
-            echo "gpio-button-hotplug.c not found. Dumping tree:"
-            find package/kernel/gpio-button-hotplug -type f 2>/dev/null | head -20
-            exit 1
-          fi
-          echo "source: $GBP"
-
-          echo "--- 原始相关行 ---"
-          grep -nE 'GPIOF_ACTIVE_LOW|GPIO_ACTIVE_LOW|remove_new|#include <linux/gpio' "$GBP" || true
-
-          if ! grep -q 'linux/gpio/machine.h' "$GBP"; then
-            if grep -q '#include <linux/gpio/consumer.h>' "$GBP"; then
-              sed -i 's|#include <linux/gpio/consumer.h>|#include <linux/gpio/consumer.h>\n#include <linux/gpio/machine.h>|' "$GBP"
-            elif grep -q '#include <linux/gpio.h>' "$GBP"; then
-              sed -i 's|#include <linux/gpio.h>|#include <linux/gpio.h>\n#include <linux/gpio/machine.h>|' "$GBP"
-            else
-              sed -i '0,/#include </s//#include <linux\/gpio\/machine.h>\n#include </' "$GBP"
-            fi
-          fi
-
-          sed -i 's/\bGPIOF_ACTIVE_LOW\b/GPIO_ACTIVE_LOW/g' "$GBP"
-          sed -i 's/\.remove_new[[:space:]]*=/\.remove =/g' "$GBP"
-
-          echo "--- 修改后相关行 ---"
-          grep -nE 'GPIO_ACTIVE_LOW|GPIOF_ACTIVE_LOW|remove_new|\.remove[[:space:]]*=|#include <linux/gpio' "$GBP" || true
-
-          rm -rf /workdir/openwrt/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8/gpio-button-hotplug
-          rm -f /workdir/openwrt/staging_dir/target-aarch64_generic_musl/stamp/.gpio-button-hotplug_installed
-
-          echo "gpio-button-hotplug patched"
+          [ "$PUSHED" = "true" ] || echo "::warning::base cache push failed"
+          docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
       - name: Compile firmware
         id: compile_firmware
@@ -729,16 +570,26 @@ jobs:
           cd /workdir/openwrt
           bash $GITHUB_WORKSPACE/${{ env.DIY_SH }} pre_build
 
-          # 释放缓存
-          sync
-          echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null || true
-
           set +e
 
-          # 首次 -j2，timeout 300m（5 小时，核心单位 m）
-          echo "===== make -j2 (timeout 300m) ====="
+          echo "===== pre-compile perl ====="
           T0=$(date +%s)
-          timeout 300m make -j2 > /tmp/build.log 2>&1 &
+          timeout 45m make package/perl/compile -j1 V=s > /tmp/perl_build.log 2>&1 &
+          PERL_PID=$!
+          while kill -0 $PERL_PID 2>/dev/null; do
+            sleep 30
+            if kill -0 $PERL_PID 2>/dev/null; then
+              echo "[perl +$(( $(date +%s) - T0 ))s] $(tail -1 /tmp/perl_build.log 2>/dev/null | head -c 150)"
+            fi
+          done
+          wait $PERL_PID
+          PERL_RESULT=$?
+          echo "  took $(( $(date +%s) - T0 ))s, exit=$PERL_RESULT"
+
+          echo ""
+          echo "===== make -j3 ====="
+          T0=$(date +%s)
+          timeout 5h make -j3 > /tmp/build.log 2>&1 &
           MAKE_PID=$!
 
           LAST_LINES=0
@@ -749,61 +600,219 @@ jobs:
               CURRENT_LINES=$(wc -l < /tmp/build.log 2>/dev/null || echo 0)
               DELTA=$((CURRENT_LINES - LAST_LINES))
               LAST_LINES=$CURRENT_LINES
-              MEM=$(free -m | awk '/^Mem:/ {print $3"/"$2"MB"}')
-              SWAP=$(free -m | awk '/^Swap:/ {print $3"/"$2"MB"}')
-              echo "[make +${ELAPSED}s +${DELTA}L mem=$MEM swap=$SWAP] $(tail -1 /tmp/build.log 2>/dev/null | head -c 150)"
+              echo "[make +${ELAPSED}s +${DELTA}L] $(tail -1 /tmp/build.log 2>/dev/null | head -c 150)"
             fi
           done
           wait $MAKE_PID
           BUILD_RESULT=$?
           echo "  took $(( $(date +%s) - T0 ))s, exit=$BUILD_RESULT"
-
-          # 若失败，用 -j1 重试 50m（足够完成剩余工作，且不超过 Job 6h 总上限）
-          if [ "$BUILD_RESULT" -ne 0 ]; then
-            echo ""
-            echo "First attempt (-j2) failed with exit=$BUILD_RESULT."
-            echo "Retry with -j1 (single-threaded, lower memory, timeout 50m)..."
-            echo ""
-
-            echo "===== make -j1 (retry, timeout 50m) ====="
-            T0=$(date +%s)
-            timeout 50m make -j1 V=s > /tmp/build2.log 2>&1 &
-            MAKE_PID=$!
-
-            LAST_LINES=0
-            while kill -0 $MAKE_PID 2>/dev/null; do
-              sleep 60
-              if kill -0 $MAKE_PID 2>/dev/null; then
-                ELAPSED=$(( $(date +%s) - T0 ))
-                CURRENT_LINES=$(wc -l < /tmp/build2.log 2>/dev/null || echo 0)
-                DELTA=$((CURRENT_LINES - LAST_LINES))
-                LAST_LINES=$CURRENT_LINES
-                MEM=$(free -m | awk '/^Mem:/ {print $3"/"$2"MB"}')
-                echo "[make-j1 +${ELAPSED}s +${DELTA}L mem=$MEM] $(tail -1 /tmp/build2.log 2>/dev/null | head -c 150)"
-              fi
-            done
-            wait $MAKE_PID
-            BUILD_RESULT=$?
-            echo "  retry took $(( $(date +%s) - T0 ))s, exit=$BUILD_RESULT"
-          fi
           set -e
 
           if [ "$BUILD_RESULT" -ne 0 ]; then
-            echo "Build failed after retry."
-            echo ""
-            echo "===== last 200 lines of -j2 log (/tmp/build.log) ====="
-            tail -200 /tmp/build.log
-            echo ""
-            echo "===== last 200 lines of -j1 retry log (/tmp/build2.log) ====="
-            tail -200 /tmp/build2.log 2>/dev/null || echo "(no retry log)"
+            echo "Build failed, last 100 lines:"
+            tail -100 /tmp/build.log
+            timeout 10m make -j1 V=s 2>&1 | tail -500
             exit 1
           fi
 
           echo ""
-          echo "===== Build succeeded ====="
-          echo ""
           echo "=== ccache stats ==="
           CCACHE_DIR=/workdir/ccache ccache -s 2>/dev/null || true
+
+      - name: Save target cache
+        if: success() && !cancelled() && steps.restore_target.outputs.hit != 'true'
+        env:
+          KV: ${{ steps.setup.outputs.kernel }}
+          KM: ${{ steps.setup.outputs.kernel_major }}
+          OW: ${{ steps.setup.outputs.ow_hash }}
+        run: |
+          set -e -o pipefail
+          cd /workdir/openwrt
+          [ -z "$KM" ] && KM="6.18"
+
+          REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          TARGET_TAG="ghcr.io/${REPO_LOWER}/r5s-618-target-cache:ow${OW}-linux-${KM}.${KV}"
+
+          echo "===== packing target cache ====="
+          docker rmi "$TARGET_TAG" 2>/dev/null || true
+
+          PACK_DIRS=()
+          for d in build_dir/target-aarch64_generic_musl \
+                   build_dir/hostpkg \
+                   staging_dir/target-aarch64_generic_musl \
+                   staging_dir/hostpkg \
+                   bin/targets/rockchip/armv8; do
+            if [ -e "$d" ]; then PACK_DIRS+=("$d"); fi
+          done
+          echo "  dirs: ${PACK_DIRS[*]:-<none>}"
+          [ ${#PACK_DIRS[@]} -eq 0 ] && exit 0
+
+          rm -rf /workdir/cache_parts
+          mkdir -p /workdir/cache_parts
+
+          cd /workdir/openwrt
+          tar -I 'zstd -6 -T0' -cf - "${PACK_DIRS[@]}" 2>/dev/null \
+            | split -a 2 -d -b 4G - /workdir/cache_parts/p_ 2>/dev/null
+
+          cd /workdir/cache_parts
+          echo "FROM scratch" > Dockerfile
+          i=0
+          for f in p_*; do
+            d="l$i"; mkdir -p "$d"; mv "$f" "$d/"
+            echo "COPY $d /cache/" >> Dockerfile
+            i=$((i+1))
+          done
+          echo "  parts: $i"
+
+          docker build -t "$TARGET_TAG" . > /tmp/tc_build.log 2>&1 || { tail -30 /tmp/tc_build.log; exit 1; }
+          rm -rf /workdir/cache_parts
+
+          echo "  pushing..."
+          PUSHED=false
+          for attempt in 1 2 3; do
+            if docker push "$TARGET_TAG" >/dev/null 2>&1; then PUSHED=true; break; fi
+            sleep 10
+          done
+          [ "$PUSHED" = "true" ] || echo "::warning::target cache push failed"
+          docker rmi "$TARGET_TAG" -f 2>/dev/null || true
+          docker builder prune -a -f 2>/dev/null || true
+
+      - name: Save ccache and prune
+        if: always() && !cancelled()
+        env:
+          KM: ${{ steps.setup.outputs.kernel_major }}
+          KEEP: ${{ env.CACHE_KEEP_VERSIONS }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e -o pipefail
+          [ -z "$KM" ] && KM="6.18"
+          KEEP="${KEEP:-1}"
+
+          echo ""
+          echo "===== packing ccache ====="
+          if [ -d /workdir/ccache ] && [ -n "$(ls -A /workdir/ccache 2>/dev/null)" ]; then
+            REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+            CCACHE_TAG="ghcr.io/${REPO_LOWER}/r5s-618-ccache:openwrt-main-linux-${KM}"
+
+            docker rmi "$CCACHE_TAG" 2>/dev/null || true
+            CCACHE_DIR=/workdir/ccache ccache -s 2>/dev/null | grep -E 'Cache size|Hits|Misses' || true
+
+            rm -rf /workdir/ccache_parts
+            mkdir -p /workdir/ccache_parts
+
+            tar -I 'zstd -6 -T0' -cf - -C /workdir ccache 2>/dev/null \
+              | split -a 2 -d -b 512M - /workdir/ccache_parts/p_ 2>/dev/null
+
+            cd /workdir/ccache_parts
+            echo "FROM scratch" > Dockerfile
+            i=0
+            for f in p_*; do
+              d="l$i"; mkdir -p "$d"; mv "$f" "$d/"
+              echo "COPY $d /cache/" >> Dockerfile
+              i=$((i+1))
+            done
+            echo "  parts: $i"
+
+            if docker build -t "$CCACHE_TAG" . > /tmp/cc_build.log 2>&1; then
+              rm -rf /workdir/ccache_parts
+              PUSHED=false
+              for attempt in 1 2 3; do
+                if docker push "$CCACHE_TAG" >/dev/null 2>&1; then PUSHED=true; break; fi
+                sleep 10
+              done
+              [ "$PUSHED" = "true" ] || echo "::warning::ccache push failed"
+              docker rmi "$CCACHE_TAG" -f 2>/dev/null || true
+            else
+              tail -30 /tmp/cc_build.log
+              rm -rf /workdir/ccache_parts
+            fi
+          else
+            echo "  ccache empty, skip"
+          fi
+
+          echo ""
+          echo "===== prune old cache versions ====="
+          OWNER=$(echo "$GITHUB_REPOSITORY" | cut -d/ -f1)
+
+          OWNER_TYPE=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+                       "https://api.github.com/users/$OWNER" 2>/dev/null | jq -r .type 2>/dev/null || echo "User")
+          if [ "$OWNER_TYPE" = "Organization" ]; then
+            API_PREFIX="/orgs/$OWNER/packages/container"
+          else
+            API_PREFIX="/users/$OWNER/packages/container"
+          fi
+
+          fetch_all_versions() {
+            local PKG="$1"; local OUT="$2"
+            : > "$OUT"
+            local PAGE=1
+            while :; do
+              local RESP
+              RESP=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+                     "https://api.github.com${API_PREFIX}/${PKG}/versions?per_page=100&page=$PAGE" 2>/dev/null || echo "[]")
+              local COUNT
+              COUNT=$(echo "$RESP" | jq 'if type=="array" then length else 0 end' 2>/dev/null || echo "0")
+              [ "$COUNT" = "0" ] && break
+              echo "$RESP" | jq -c '.[]' >> "$OUT" 2>/dev/null || true
+              [ "$COUNT" -lt 100 ] && break
+              PAGE=$((PAGE + 1))
+            done
+          }
+
+          delete_version() {
+            local PKG="$1"; local VID="$2"; local HTTP
+            HTTP=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+                   -H "Authorization: Bearer $GH_TOKEN" \
+                   "https://api.github.com${API_PREFIX}/${PKG}/versions/$VID" 2>/dev/null || echo "000")
+            case "$HTTP" in
+              204|200) echo "    deleted      $VID" ;;
+              404)     echo "    already gone $VID" ;;
+              *)       echo "    failed       $VID (HTTP $HTTP)" ;;
+            esac
+          }
+
+          prune_package() {
+            local PKG="$1"; local PREFIX="$2"; local UNTAGGED_AGE_DAYS="$3"
+            echo "--- ${PKG} (prefix='${PREFIX}', keep=${KEEP}, untagged>${UNTAGGED_AGE_DAYS}d) ---"
+            local ALL; ALL=$(mktemp)
+            fetch_all_versions "$PKG" "$ALL"
+            local TOTAL; TOTAL=$(wc -l < "$ALL" | tr -d ' ')
+            echo "  total versions: $TOTAL"
+            if [ "$TOTAL" = "0" ]; then rm -f "$ALL"; return 0; fi
+
+            local CUTOFF
+            CUTOFF=$(date -u -d "-${UNTAGGED_AGE_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)
+
+            local PLAN_TAGGED
+            PLAN_TAGGED=$(jq -r --arg p "$PREFIX" '
+              select((.metadata.container.tags // []) | any(startswith($p)))
+              | [.id, .created_at] | @tsv
+            ' "$ALL" 2>/dev/null | sort -k2 -r | awk -v keep="$KEEP" 'NR>keep {print $1}' || true)
+
+            local PLAN_UNTAGGED
+            PLAN_UNTAGGED=$(jq -r --arg cutoff "$CUTOFF" '
+              select((.metadata.container.tags // []) | length == 0)
+              | select(.created_at < $cutoff)
+              | .id
+            ' "$ALL" 2>/dev/null || true)
+
+            local PLAN
+            PLAN=$(printf '%s\n%s\n' "$PLAN_TAGGED" "$PLAN_UNTAGGED" | grep -E '^[0-9]+$' | sort -u || true)
+
+            if [ -z "$PLAN" ]; then echo "  (nothing to prune)"; rm -f "$ALL"; return 0; fi
+            echo "  pruning $(echo "$PLAN" | wc -l) versions..."
+            echo "$PLAN" | while read -r VID; do
+              [ -z "$VID" ] && continue
+              delete_version "$PKG" "$VID"
+            done
+            rm -f "$ALL"
+          }
+
+          prune_package "r5s-618-base-cache"   "openwrt-main-linux-" 3
+          prune_package "r5s-618-target-cache" "ow"                   3
+          prune_package "r5s-618-ccache"       "openwrt-main-linux-" 3
+          echo ""
+          echo "=== prune done ==="
 
       - name: Collect and upload artifacts
         if: success()
@@ -813,30 +822,8 @@ jobs:
           cd /workdir/openwrt
           OUT="bin/targets/rockchip/armv8"
           TAG="${{ needs.prepare_release.outputs.release_tag }}"
-          FULL_VERSION="${{ steps.kernel_ver.outputs.full_version }}"
-          BUILD_DATE=$(date +%Y-%m-%d)
-
-          echo "早期检测的内核版本: $FULL_VERSION"
-
-          MOD=$(find staging_dir -maxdepth 6 -type d -path '*/lib/modules/6.18*' 2>/dev/null | head -1)
-          if [ -n "$MOD" ]; then
-            FULL_VERSION_2=$(basename "$MOD")
-            if [ "$FULL_VERSION" != "$FULL_VERSION_2" ]; then
-              echo "版本号二次核对不一致：早期=$FULL_VERSION，编译后=$FULL_VERSION_2"
-              echo "使用编译后检测到的：$FULL_VERSION_2"
-              FULL_VERSION="$FULL_VERSION_2"
-            else
-              echo "版本号二次核对一致：$FULL_VERSION_2"
-            fi
-          fi
-
-          if [ -z "$FULL_VERSION" ]; then
-            echo "最终版本号为空"
-            exit 1
-          fi
-
-          ARTIFACT_PREFIX="${MODEL_NAME}-Linux-${FULL_VERSION}-${BUILD_DATE}"
-          echo "产物前缀: $ARTIFACT_PREFIX"
+          ARTIFACT_PREFIX=$(echo "$TAG" | sed "s/^${MODEL_NAME}-OpenWrt-/${MODEL_NAME}-OpenWrt-${OPENWRT_VER}-/")
+          KV_RAW="${{ steps.setup.outputs.kernel_major }}.${{ steps.setup.outputs.kernel }}"
 
           IMG_EXT4_GZ=$(find "$OUT" -maxdepth 1 -type f -name "*nanopi-r5s-ext4-sysupgrade.img.gz" | head -1)
           [ -n "$IMG_EXT4_GZ" ] || { echo "ext4 img missing"; exit 1; }
@@ -858,19 +845,12 @@ jobs:
           cp "$IMG_SQ_GZ"   "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-squashfs-sysupgrade.img.gz"
           cp "$MANIFEST"    "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-manifest.txt"
 
-          [ -f .config ] && cp .config "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-config.txt"
-
-          VMLINUX=$(find "$OUT" -maxdepth 1 -name "vmlinux" -type f | head -1)
-          [ -n "$VMLINUX" ] && cp "$VMLINUX" "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-vmlinux"
-
           SUMFILE=$(find "$OUT" -maxdepth 1 -name "sha256sums" -type f | head -1)
           [ -n "$SUMFILE" ] && cp "$SUMFILE" "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-sha256sums.txt"
 
           {
-            echo "kernel: Linux ${FULL_VERSION} (unifreq/linux-6.18.y)"
-            echo "kernel repo: ${{ env.KERNEL_REPO }}"
-            echo "kernel ref: ${{ env.KERNEL_REF }}"
-            echo "openwrt branch: ${{ env.OPENWRT_BRANCH }}"
+            echo "kernel version: ${KV_RAW}"
+            echo "openwrt branch: main"
             echo "openwrt commit: $(git rev-parse HEAD)"
             echo "build time: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "$GITHUB_WORKSPACE/artifact/${ARTIFACT_PREFIX}-build-info.txt"
@@ -886,25 +866,18 @@ jobs:
           RELEASE_FILES=(*.gz)
           shopt -u nullglob
           gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
-
-          NOTES_FILE=/tmp/release_notes.txt
-          {
-            echo "Kernel: Linux ${FULL_VERSION} (unifreq/linux-6.18.y)"
-            echo "OpenWrt: ${{ env.OPENWRT_BRANCH }} ($(git rev-parse --short HEAD))"
-            echo "Build: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          } > "$NOTES_FILE"
-          gh release edit "$TAG" --notes-file "$NOTES_FILE" || true
+          gh release edit "$TAG" --notes "Kernel: ${KV_RAW} (main branch, 6.18 LTS)" || true
 
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: r5s-linux-${{ needs.prepare_release.outputs.release_tag }}
+          name: r5s618-firmware-${{ needs.prepare_release.outputs.release_tag }}
           path: artifact/
           retention-days: 30
 
   cleanup_self:
-    name: Cleanup workflow history
-    runs-on: ubuntu-latest
+    name: Cleanup 6.18 workflow history
+    runs-on: ubuntu-24.04
     needs: [prepare_release, build]
     if: ${{ always() }}
     permissions:
@@ -915,7 +888,7 @@ jobs:
         uses: Mattraks/delete-workflow-runs@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          keep_minimum_runs: 10
-          retain_days: 30
-          delete_workflow_pattern: "Build Linux 6.18 for NanoPi R5S"
+          keep_minimum_runs: 0
+          retain_days: 0
+          delete_workflow_pattern: "Build OpenWrt for NanoPi R5S (Linux 6.18)"
           repository: ${{ github.repository }}
