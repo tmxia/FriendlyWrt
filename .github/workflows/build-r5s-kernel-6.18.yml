@@ -27,7 +27,6 @@ env:
   MODEL_NAME: 'R5S-6.18'
   OPENWRT_BRANCH: 'main'
   OPENWRT_REPO: 'https://github.com/openwrt/openwrt.git'
-  # 仓库里这两个文件不动，workflow 在 runner 副本上 sed 适配
   CONFIG_FILE: 'scripts/r5s.config'
   DIY_SH: 'scripts/r5s_customize.sh'
   CACHE_KEEP_VERSIONS: '1'
@@ -102,39 +101,75 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ===== 6.18 适配：只改 runner 上的 checkout 副本，不写回仓库 =====
+      # ===== 6.18 适配（runner 上完成，仓库文件不改） =====
       - name: Adapt scripts for Linux 6.18 (runner-only, repo untouched)
         run: |
           set -euo pipefail
           CFG="$GITHUB_WORKSPACE/scripts/r5s.config"
           DIY="$GITHUB_WORKSPACE/scripts/r5s_customize.sh"
 
-          echo "===== patch $CFG ====="
-
+          echo "===== [1/3] patch $CFG ====="
           sed -i 's/^CONFIG_LINUX_6_12=y/CONFIG_LINUX_6_18=y/' "$CFG"
           grep -q '^CONFIG_LINUX_6_18=y' "$CFG" || { echo "ERROR: CONFIG_LINUX_6_18 not set"; exit 1; }
-
           sed -i '/^CONFIG_GCC_VERSION=/d' "$CFG"
-
           sed -i 's/^CONFIG_DEFAULT_kmod-gpio-button-hotplug=y/CONFIG_DEFAULT_kmod-button-hotplug=y/' "$CFG"
           sed -i 's/^CONFIG_PACKAGE_kmod-gpio-button-hotplug=y/CONFIG_PACKAGE_kmod-button-hotplug=y/' "$CFG"
           grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=y' "$CFG" \
             || echo 'CONFIG_PACKAGE_kmod-button-hotplug=y' >> "$CFG"
-
           grep -q '^CONFIG_PACKAGE_kmod-input-adc-keys=y' "$CFG" \
             || echo 'CONFIG_PACKAGE_kmod-input-adc-keys=y' >> "$CFG"
 
-          echo "===== patch $DIY ====="
-
+          echo "===== [2/3] patch $DIY (branch / kernel version) ====="
           sed -i 's|openwrt-25\.12|openwrt-main|g' "$DIY"
           sed -i 's|KERNEL_VERSION="6\.12"|KERNEL_VERSION="6.18"|' "$DIY"
 
-          echo "===== diff summary (runner only) ====="
-          echo "--- r5s.config 6.18 diffs ---"
-          grep -nE 'CONFIG_LINUX_6_1[28]=|CONFIG_GCC_VERSION|kmod-(gpio-)?button-hotplug|kmod-input-adc-keys' "$CFG" || true
-          echo "--- r5s_customize.sh 6.18 diffs ---"
-          grep -nE 'openwrt-main|KERNEL_VERSION="6\.18"' "$DIY" || true
+          echo "===== [3/3] patch $DIY (profile.d fix, avoid profile.legacy NOTICE) ====="
 
+          # 删除旧逻辑（直接 sed 修改 /etc/profile -> 6.18 触发 profile.legacy NOTICE）
+          sed -i '/^ PROFILE_FILE="package\/base-files\/files\/etc\/profile"$/,+4d' "$DIY"
+
+          # 生成 profile.d PATH 注入块（保留 6.12 行为：PATH 末尾追加 .）
+          printf '%s\n' \
+              ' # 6.18: PATH injection via profile.d (avoids /etc/profile NOTICE)' \
+              ' mkdir -p package/base-files/files/etc/profile.d' \
+              ' cat > package/base-files/files/etc/profile.d/00-path-dot.sh << '"'"'PDP'"'"'' \
+              '#!/bin/sh' \
+              'case ":$PATH:" in' \
+              '    *:.:*) ;;' \
+              '    *) export PATH="$PATH:." ;;' \
+              'esac' \
+              'PDP' \
+              ' chmod +x package/base-files/files/etc/profile.d/00-path-dot.sh' \
+              ' echo "profile.d: injected PATH with ."' \
+              > /tmp/path-dot-block.txt
+
+          sed -i '/^ : > package\/base-files\/files\/etc\/banner$/r /tmp/path-dot-block.txt' "$DIY"
+
+          # 在 uci-defaults 的仓库 list 清理循环之后追加 profile.legacy 清理
+          printf '%s\n' \
+              '' \
+              '# 6.18: 清理 sysupgrade 遗留的 /etc/profile.d/profile.legacy（消除登录 NOTICE）' \
+              'rm -f /etc/profile.d/profile.legacy' \
+              > /tmp/legacy-cleanup-block.txt
+
+          REPO_LINE=$(grep -n '^for f in /etc/apk/repositories.d/\*\.list; do$' "$DIY" | cut -d: -f1 | head -1)
+          if [ -z "$REPO_LINE" ]; then
+            echo "ERROR: uci-defaults repo loop not found"; exit 1
+          fi
+          DONE_LINE=$((REPO_LINE + 2))
+          sed -i "${DONE_LINE}r /tmp/legacy-cleanup-block.txt" "$DIY"
+
+          # 校验
+          grep -q '00-path-dot.sh' "$DIY" || { echo "ERROR: profile.d not injected"; exit 1; }
+          grep -q 'profile.legacy' "$DIY" || { echo "ERROR: legacy cleanup not injected"; exit 1; }
+          if grep -q "sed -i '/^export PATH=/a" "$DIY"; then
+            echo "ERROR: old /etc/profile sed still present"; exit 1
+          fi
+
+          echo ""
+          echo "===== verify 6.18 adaptations ====="
+          grep -nE 'CONFIG_LINUX_6_1[28]=|kmod-(gpio-)?button-hotplug|kmod-input-adc-keys' "$CFG" || true
+          grep -nE 'openwrt-main|KERNEL_VERSION="6\.18"|00-path-dot\.sh|profile\.legacy' "$DIY" || true
           echo "repo-tracked files modified (runner-only): $(git -C "$GITHUB_WORKSPACE" status --porcelain scripts/ | wc -l)"
 
       - name: Setup build environment
