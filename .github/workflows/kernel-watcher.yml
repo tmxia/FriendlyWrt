@@ -22,6 +22,8 @@ jobs:
       nanopi_msg: ${{ steps.nanopi_msg.outputs.msg }}
       openwrt_changed: ${{ steps.openwrt.outputs.changed }}
       openwrt_version: ${{ steps.openwrt.outputs.version }}
+      openwrt_618_changed: ${{ steps.openwrt_618.outputs.changed }}
+      openwrt_618_version: ${{ steps.openwrt_618.outputs.version }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -111,6 +113,46 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Fetch openwrt main kernel 6.18 version
+        id: openwrt_618
+        run: |
+          RESP=$(curl -sS -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: kernel-watcher" \
+            "https://api.github.com/repos/openwrt/openwrt/contents/target/linux/generic/kernel-6.18?ref=main" || true)
+          CONTENT=$(printf '%s' "$RESP" | jq -r '.content // empty' 2>/dev/null | base64 -d 2>/dev/null || true)
+          SUFFIX=$(printf '%s' "$CONTENT" | grep -E '^LINUX_VERSION-6\.18' | head -1 | awk -F'=' '{print $2}' | tr -d ' \r' || true)
+
+          if [ -n "$SUFFIX" ]; then
+            VERSION="6.18${SUFFIX}"
+          else
+            echo "::warning::cannot parse kernel 6.18 version, falling back to SHA"
+            SHA_RESP=$(curl -sS -H "Accept: application/vnd.github+json" \
+              -H "User-Agent: kernel-watcher" \
+              "https://api.github.com/repos/openwrt/openwrt/commits/main" || true)
+            VERSION=$(printf '%s' "$SHA_RESP" | jq -r '.sha // empty' 2>/dev/null || true)
+          fi
+
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "::warning::Cannot fetch openwrt main kernel 6.18 version"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          git fetch origin master || true
+          RECORDED=""
+          if git cat-file -e origin/master:.openwrt-main-6.18-version 2>/dev/null; then
+            RECORDED=$(git show origin/master:.openwrt-main-6.18-version | head -n1 | tr -d '[:space:]')
+          fi
+
+          echo "recorded=$RECORDED"
+          echo "current=$VERSION"
+          if [ "$RECORDED" = "$VERSION" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   trigger:
     needs: check
     runs-on: ubuntu-latest
@@ -119,6 +161,9 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       needs.check.outputs.nanopi_changed == 'true' ||
       needs.check.outputs.openwrt_changed == 'true'
+    outputs:
+      nanopi_outcome: ${{ steps.trigger_nanopi.outcome }}
+      r5s_612_outcome: ${{ steps.trigger_r5s.outcome }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -229,37 +274,164 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
           echo "Triggered build-r5s-openwrt-kernel.yml"
 
+  trigger_618:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      needs.check.outputs.openwrt_618_changed == 'true'
+    outputs:
+      r5s_618_outcome: ${{ steps.trigger_r5s_618.outcome }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Trigger R5S 6.18 firmware, wait, then trigger kernel
+        id: trigger_r5s_618
+        env:
+          MAX_WAIT_SECONDS: "12600"
+          POLL_INTERVAL: "60"
+          API_FAIL_LIMIT: "10"
+          API_RETRY_INTERVAL: "30"
+        run: |
+          echo "Triggering build-r5s-linux6.18.yml (kernel: ${{ needs.check.outputs.openwrt_618_version }})..."
+          TRIGGER_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run build-r5s-linux6.18.yml \
+            -f replace_existing=false \
+            --repo "$GITHUB_REPOSITORY"
+
+          RUN_ID=""
+          for i in $(seq 1 30); do
+            sleep 10
+            RUN_ID=$(gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow=build-r5s-linux6.18.yml \
+              --event=workflow_dispatch \
+              --limit 5 \
+              --json databaseId,createdAt \
+              --jq "[.[] | select(.createdAt >= \"$TRIGGER_TIME\")] | .[0].databaseId // empty" \
+              2>/dev/null || true)
+            if [ -n "$RUN_ID" ]; then
+              break
+            fi
+            echo "waiting for 6.18 firmware run to appear... (${i}/30)"
+          done
+
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::Cannot locate 6.18 firmware run id after 300s; aborting so records are NOT committed"
+            exit 1
+          fi
+          echo "6.18 Firmware run id: $RUN_ID"
+
+          echo ""
+          echo "===== waiting for 6.18 firmware run to complete ====="
+          START_TS=$(date +%s)
+          API_FAILS=0
+          FINAL_CONCLUSION=""
+
+          while :; do
+            ELAPSED=$(( $(date +%s) - START_TS ))
+            if [ "$ELAPSED" -gt "$MAX_WAIT_SECONDS" ]; then
+              echo "::error::6.18 firmware run did not complete within ${MAX_WAIT_SECONDS}s"
+              gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+              exit 1
+            fi
+
+            STATUS_JSON=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --json status,conclusion 2>/dev/null || echo "")
+
+            if [ -z "$STATUS_JSON" ]; then
+              API_FAILS=$((API_FAILS + 1))
+              echo "[${ELAPSED}s] API query failed (${API_FAILS}/${API_FAIL_LIMIT}), retry in ${API_RETRY_INTERVAL}s"
+              if [ "$API_FAILS" -ge "$API_FAIL_LIMIT" ]; then
+                echo "::error::Too many consecutive API failures; giving up"
+                exit 1
+              fi
+              sleep "$API_RETRY_INTERVAL"
+              continue
+            fi
+
+            API_FAILS=0
+            STATUS=$(printf '%s' "$STATUS_JSON" | jq -r '.status // ""')
+            CONCLUSION=$(printf '%s' "$STATUS_JSON" | jq -r '.conclusion // ""')
+            echo "[${ELAPSED}s] status=$STATUS conclusion=${CONCLUSION:-<none>}"
+
+            if [ "$STATUS" = "completed" ]; then
+              FINAL_CONCLUSION="$CONCLUSION"
+              break
+            fi
+
+            sleep "$POLL_INTERVAL"
+          done
+
+          if [ "$FINAL_CONCLUSION" != "success" ]; then
+            echo "::error::6.18 firmware build finished with conclusion=$FINAL_CONCLUSION; aborting so records are NOT committed"
+            gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null | tail -100 || true
+            exit 1
+          fi
+
+          echo ""
+          echo "===== 6.18 firmware succeeded, triggering 6.18 kernel build ====="
+          gh workflow run build-r5s-kernel-6.18.yml \
+            -f replace_existing=false \
+            --repo "$GITHUB_REPOSITORY"
+          echo "Triggered build-r5s-kernel-6.18.yml"
+
+  commit:
+    needs: [check, trigger, trigger_618]
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Commit updated records
-        if: always()
         env:
           EVENT_NAME: ${{ github.event_name }}
           NANOPI_CHANGED: ${{ needs.check.outputs.nanopi_changed }}
           NANOPI_SHA: ${{ needs.check.outputs.nanopi_sha }}
           NANOPI_MSG: ${{ needs.check.outputs.nanopi_msg }}
-          NANOPI_OK: ${{ steps.trigger_nanopi.outcome == 'success' }}
+          NANOPI_OK: ${{ needs.trigger.outputs.nanopi_outcome }}
           OPENWRT_CHANGED: ${{ needs.check.outputs.openwrt_changed }}
           OPENWRT_VERSION: ${{ needs.check.outputs.openwrt_version }}
-          OPENWRT_OK: ${{ steps.trigger_r5s.outcome == 'success' }}
+          OPENWRT_OK: ${{ needs.trigger.outputs.r5s_612_outcome }}
+          OPENWRT_618_CHANGED: ${{ needs.check.outputs.openwrt_618_changed }}
+          OPENWRT_618_VERSION: ${{ needs.check.outputs.openwrt_618_version }}
+          OPENWRT_618_OK: ${{ needs.trigger_618.outputs.r5s_618_outcome }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
           WRITE_NANOPI=false
           WRITE_OPENWRT=false
+          WRITE_OPENWRT_618=false
 
-          if [ "$NANOPI_CHANGED" = "true" ] && [ "$NANOPI_OK" = "true" ]; then
+          if [ "$NANOPI_CHANGED" = "true" ] && [ "$NANOPI_OK" = "success" ]; then
             WRITE_NANOPI=true
           fi
 
-          if [ "$OPENWRT_OK" = "true" ]; then
+          if [ "$OPENWRT_OK" = "success" ]; then
             if [ "$OPENWRT_CHANGED" = "true" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
               WRITE_OPENWRT=true
             fi
           fi
 
+          if [ "$OPENWRT_618_OK" = "success" ]; then
+            if [ "$OPENWRT_618_CHANGED" = "true" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              WRITE_OPENWRT_618=true
+            fi
+          fi
+
           echo "event=$EVENT_NAME"
-          echo "write_nanopi=$WRITE_NANOPI  write_openwrt=$WRITE_OPENWRT"
-          if [ "$WRITE_NANOPI" = "false" ] && [ "$WRITE_OPENWRT" = "false" ]; then
+          echo "write_nanopi=$WRITE_NANOPI  write_openwrt=$WRITE_OPENWRT  write_openwrt_618=$WRITE_OPENWRT_618"
+          if [ "$WRITE_NANOPI" = "false" ] && [ "$WRITE_OPENWRT" = "false" ] && [ "$WRITE_OPENWRT_618" = "false" ]; then
             echo "Nothing to commit (no changes, or triggers failed). Next run will retry."
             exit 0
           fi
@@ -282,7 +454,11 @@ jobs:
             echo "$OPENWRT_VERSION" > .openwrt-25.12-version
           fi
 
-          git add .kernel-version .openwrt-25.12-version 2>/dev/null || git add -A
+          if [ "$WRITE_OPENWRT_618" = "true" ] && [ -n "$OPENWRT_618_VERSION" ]; then
+            echo "$OPENWRT_618_VERSION" > .openwrt-main-6.18-version
+          fi
+
+          git add .kernel-version .openwrt-25.12-version .openwrt-main-6.18-version 2>/dev/null || git add -A
 
           if git diff --cached --quiet; then
             echo "No changes to commit."
@@ -307,7 +483,7 @@ jobs:
   cleanup_self:
     name: Cleanup Self Workflow History
     runs-on: ubuntu-latest
-    needs: [check, trigger]
+    needs: [check, trigger, trigger_618, commit]
     if: ${{ always() }}
     permissions:
       actions: write
