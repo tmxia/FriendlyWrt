@@ -609,6 +609,7 @@ jobs:
           [ "$PUSHED" = "true" ] || echo "::warning::base cache push failed"
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
+      # ===== 修复点 1：编译 package/kernel 下全部 kmod 包（含 r8125）=====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -641,9 +642,9 @@ jobs:
             exit 1
           fi
 
-          echo "===== make package/kernel/linux/compile ====="
+          echo "===== make package/kernel/compile（全部 kmod 包：linux + r8125 等）====="
           T0=$(date +%s)
-          timeout 60m make package/kernel/linux/compile -j$(nproc) > /tmp/kmod_compile.log 2>&1 &
+          timeout 120m make package/kernel/compile -j$(nproc) > /tmp/kmod_compile.log 2>&1 &
           KMOD_PID=$!
           LAST_LINES=0
           while kill -0 $KMOD_PID 2>/dev/null; do
@@ -662,13 +663,13 @@ jobs:
           if [ "$KMOD_RESULT" -ne 0 ]; then
             echo "kmod compile failed, last 100 lines:"
             tail -100 /tmp/kmod_compile.log
-            timeout 10m make package/kernel/linux/compile -j1 V=s 2>&1 | tail -300
+            timeout 10m make package/kernel/compile -j1 V=s 2>&1 | tail -300
             exit 1
           fi
 
           echo "===== install kernel/modules to staging ====="
           make target/linux/install -j1 > /tmp/kernel_install.log 2>&1 || true
-          make package/kernel/linux/install -j1 > /tmp/kmod_install.log 2>&1 || true
+          make package/kernel/install -j1 > /tmp/kmod_install.log 2>&1 || true
 
           set -e
 
@@ -734,6 +735,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
+      # ===== 修复点 2：打包前做 modules 完整性校验 =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -887,6 +889,48 @@ jobs:
             done
             depmod -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>/dev/null || true
           fi
+
+          echo ""
+          echo "===== modules 完整性校验（防 LAN 断网）====="
+          MOD_ROOT="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
+          [ -d "$MOD_ROOT" ] || { echo "ERROR: modules dir missing: $MOD_ROOT"; exit 1; }
+
+          MISSING=""
+
+          R8125_FOUND=0
+          for f in r8125.ko r8125.ko.gz r8125.ko.xz r8125.ko.zst; do
+            find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { R8125_FOUND=1; break; }
+          done
+          if [ "$R8125_FOUND" -eq 0 ]; then
+            grep -qE 'drivers/net/ethernet/realtek/r8125' "$MOD_ROOT/modules.builtin" 2>/dev/null || MISSING="$MISSING r8125.ko"
+          fi
+
+          GMAC_FOUND=0
+          for f in stmmac.ko dwmac-rk.ko stmmac-platform.ko; do
+            find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { GMAC_FOUND=1; break; }
+          done
+          if [ "$GMAC_FOUND" -eq 0 ]; then
+            grep -qE 'drivers/net/ethernet/stmicro/stmmac' "$MOD_ROOT/modules.builtin" 2>/dev/null || MISSING="$MISSING stmmac/dwmac-rk.ko"
+          fi
+
+          PHY_FOUND=0
+          for f in realtek.ko rtl8211f.ko; do
+            find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { PHY_FOUND=1; break; }
+          done
+          if [ "$PHY_FOUND" -eq 0 ]; then
+            grep -qE 'drivers/net/phy/realtek' "$MOD_ROOT/modules.builtin" 2>/dev/null || echo "::warning::PHY realtek/rtl8211f module not found (may be builtin)"
+          fi
+
+          ls "$MOD_ROOT"/modules.dep* >/dev/null 2>&1 || MISSING="$MISSING modules.dep"
+
+          if [ -n "$MISSING" ]; then
+            echo "ERROR: modules 包缺少关键文件:$MISSING"
+            echo "  提示: 内核包必须编译 package/kernel 下全部 kmod 包（含 r8125）"
+            echo "  检查: ls $MOD_ROOT"
+            find "$MOD_ROOT" -maxdepth 4 -type f | head -50 || true
+            exit 1
+          fi
+          echo "OK: modules 完整性校验通过（r8125 / GMAC / modules.dep）"
 
           tar -czf "$OUT/modules-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/modules" .
 
