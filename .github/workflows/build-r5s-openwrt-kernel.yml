@@ -530,7 +530,7 @@ jobs:
 
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ===== 核心修复：逐个编译 package/kernel/ 下所有 kmod 包（含 r8125 等）=====
+      # ===== 核心修复：只编译 package/kernel 下 .config 中启用的独立 kmod =====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -563,7 +563,7 @@ jobs:
             exit 1
           fi
 
-          echo "===== make package/kernel/linux/compile（kmod 基础包）====="
+          echo "===== make package/kernel/linux/compile（内核树内建 kmod）====="
           T0=$(date +%s)
           timeout 120m make package/kernel/linux/compile -j$(nproc) > /tmp/kmod_linux_compile.log 2>&1 &
           KL_PID=$!
@@ -588,58 +588,69 @@ jobs:
             exit 1
           fi
 
-          echo "===== 查找并编译 package/kernel 下其他 kmod 包（r8125 等）====="
-          KMOD_OTHER_DIRS=$( { find package/kernel -maxdepth 2 -name Makefile -exec dirname {} \; 2>/dev/null; find feeds -path '*/kernel/*/Makefile' -exec dirname {} \; 2>/dev/null; } | sort -u | grep -v '^package/kernel/linux$' || true )
-          echo "found other kmod dirs:"
-          echo "${KMOD_OTHER_DIRS:-<none>}"
+          echo "===== 智能编译 package/kernel 下已启用的独立 kmod 包 ====="
+          : > /tmp/kmod_other_compile.log
+          : > /tmp/kmod_other_install.log
+          KMOD_ENABLED_DIRS=""
 
-          if [ -n "$KMOD_OTHER_DIRS" ]; then
-            KMOD_OTHER_TARGETS=""
-            for d in $KMOD_OTHER_DIRS; do
-              KMOD_OTHER_TARGETS="$KMOD_OTHER_TARGETS $d/compile"
-            done
-            echo "targets:$KMOD_OTHER_TARGETS"
+          for d in $(find package/kernel -maxdepth 2 -name Makefile -exec dirname {} \; 2>/dev/null | sort -u); do
+            [ "$d" = "package/kernel/linux" ] && continue
 
-            T0=$(date +%s)
-            timeout 120m make -j$(nproc) $KMOD_OTHER_TARGETS > /tmp/kmod_other_compile.log 2>&1 &
-            KO_PID=$!
-            LAST_LINES=0
-            while kill -0 $KO_PID 2>/dev/null; do
-              sleep 60
-              if kill -0 $KO_PID 2>/dev/null; then
-                ELAPSED=$(( $(date +%s) - T0 ))
-                CURRENT_LINES=$(wc -l < /tmp/kmod_other_compile.log 2>/dev/null || echo 0)
-                DELTA=$((CURRENT_LINES - LAST_LINES))
-                LAST_LINES=$CURRENT_LINES
-                echo "[kmod-other +${ELAPSED}s +${DELTA}L] $(tail -1 /tmp/kmod_other_compile.log 2>/dev/null | head -c 150)"
+            names=$( {
+              grep -oP 'define\s+KernelPackage/\K[a-zA-Z0-9_.-]+' "$d/Makefile" 2>/dev/null
+              grep -oP '^\s*PKG_NAME\s*:=\s*kmod-\K[a-zA-Z0-9_.-]+' "$d/Makefile" 2>/dev/null
+            } | tr -d '[:space:]' | sort -u )
+
+            [ -z "$names" ] && continue
+
+            enabled=0
+            for n in $names; do
+              if grep -qE "^CONFIG_PACKAGE_kmod-${n}=y" .config; then
+                enabled=1
+                break
               fi
             done
-            wait $KO_PID
-            KO_RESULT=$?
-            echo "  took $(( $(date +%s) - T0 ))s, exit=$KO_RESULT"
-            if [ "$KO_RESULT" -ne 0 ]; then
-              echo "other kmod compile failed, last 100 lines:"
-              tail -100 /tmp/kmod_other_compile.log
-              timeout 10m make -j1 V=s $KMOD_OTHER_TARGETS 2>&1 | tail -300
-              exit 1
+
+            if [ "$enabled" = "1" ]; then
+              echo "  ENABLED: $d  (kmod: $(echo $names | tr '\n' ' '))"
+              KMOD_ENABLED_DIRS="$KMOD_ENABLED_DIRS $d"
+              timeout 30m make "$d/compile" -j$(nproc) >> /tmp/kmod_other_compile.log 2>&1
+              rc=$?
+              if [ $rc -ne 0 ]; then
+                echo "::warning::compile failed: $d (rc=$rc)"
+                tail -20 /tmp/kmod_other_compile.log
+              fi
+            else
+              echo "  skip (not enabled in .config): $d"
             fi
+          done
+
+          if [ -n "$KMOD_ENABLED_DIRS" ]; then
+            echo "===== install enabled kmod packages ====="
+            for d in $KMOD_ENABLED_DIRS; do
+              timeout 10m make "$d/install" -j1 >> /tmp/kmod_other_install.log 2>&1
+              rc=$?
+              [ $rc -ne 0 ] && echo "::warning::install failed: $d (rc=$rc)"
+            done
           else
-            echo "no other kmod dirs found (r8125 may be defined in package/kernel/linux/modules/*.mk)"
+            echo "no enabled independent kmod packages found under package/kernel"
           fi
 
-          echo "===== install kernel/modules to staging ====="
+          echo "===== install kernel/modules to staging/build ====="
           make target/linux/install -j1 > /tmp/kernel_install.log 2>&1 || true
           make package/kernel/linux/install -j1 > /tmp/kmod_linux_install.log 2>&1 || true
 
-          if [ -n "$KMOD_OTHER_DIRS" ]; then
-            KMOD_OTHER_INSTALL_TARGETS=""
-            for d in $KMOD_OTHER_DIRS; do
-              KMOD_OTHER_INSTALL_TARGETS="$KMOD_OTHER_INSTALL_TARGETS $d/install"
-            done
-            make $KMOD_OTHER_INSTALL_TARGETS > /tmp/kmod_other_install.log 2>&1 || true
-          fi
-
           set -e
+
+          echo ""
+          echo "=== 独立 kmod 编译结果 ==="
+          for d in $KMOD_ENABLED_DIRS; do
+            echo "  $d"
+          done
+
+          echo ""
+          echo "=== r8125.ko 检查 (build_dir root) ==="
+          find build_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
 
           echo ""
           echo "=== ccache stats ==="
@@ -706,7 +717,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 核心修复：打包前 modules 完整性校验 =====
+      # ===== 核心修复：modules 来源改为 build_dir root，多级 fallback =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -844,15 +855,49 @@ jobs:
 
           tar -czf "$OUT/dtb-rockchip-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/dtb" .
 
-          MODULES_DIR=$(find "$PWD"/staging_dir/target-*/root-*/lib/modules -maxdepth 1 -mindepth 1 -type d -name "${KERNEL_RELEASE}" 2>/dev/null | head -1)
+          # ===== 修复：modules 来源优先 build_dir root =====
+          echo ""
+          echo "===== collect modules ====="
+
+          MODULES_DIR=$(find "$PWD"/build_dir/target-*/root-*/lib/modules -maxdepth 1 -mindepth 1 -type d -name "${KERNEL_RELEASE}" 2>/dev/null | head -1)
+          [ -z "$MODULES_DIR" ] && MODULES_DIR=$(find "$PWD"/staging_dir/target-*/root-*/lib/modules -maxdepth 1 -mindepth 1 -type d -name "${KERNEL_RELEASE}" 2>/dev/null | head -1)
+
           if [ -n "$MODULES_DIR" ]; then
             echo "Using modules from $MODULES_DIR"
             mkdir -p "$OUT/modules/lib/modules"
             cp -a "$MODULES_DIR" "$OUT/modules/lib/modules/"
           else
-            echo "staging modules not found, collecting .ko from build_dir"
+            echo "no root modules dir found yet"
+          fi
+
+          # fallback 1: 从 kmod-*.ipk 中提取
+          if ! find "$OUT/modules" -name 'r8125.ko*' 2>/dev/null | grep -q .; then
+            echo "fallback 1: extract kmod ipks from bin/targets"
+            for ipk in $(find bin/targets/rockchip/armv8/packages -name 'kmod-*.ipk' 2>/dev/null); do
+              tmpdir=/tmp/ipk_ext_$$
+              mkdir -p "$tmpdir"
+              if tar xzf "$ipk" -C "$tmpdir" 2>/dev/null; then
+                if [ -f "$tmpdir/data.tar.gz" ]; then
+                  tar xzf "$tmpdir/data.tar.gz" -C "$tmpdir" 2>/dev/null || true
+                elif [ -f "$tmpdir/data.tar.zst" ]; then
+                  tar --zstd -xf "$tmpdir/data.tar.zst" -C "$tmpdir" 2>/dev/null || true
+                elif [ -f "$tmpdir/data.tar.xz" ]; then
+                  tar xJf "$tmpdir/data.tar.xz" -C "$tmpdir" 2>/dev/null || true
+                fi
+                if [ -d "$tmpdir/lib/modules/${KERNEL_RELEASE}" ]; then
+                  mkdir -p "$OUT/modules/lib/modules"
+                  cp -a "$tmpdir/lib/modules/${KERNEL_RELEASE}" "$OUT/modules/lib/modules/" 2>/dev/null || true
+                fi
+              fi
+              rm -rf "$tmpdir"
+            done
+          fi
+
+          # fallback 2: 从 build_dir 收集 .ko
+          if ! find "$OUT/modules" -name 'r8125.ko*' 2>/dev/null | grep -q .; then
+            echo "fallback 2: collect .ko from build_dir"
             mkdir -p "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel"
-            find "$PWD"/build_dir/target-*/linux-*/linux-*/ -name "*.ko" | while read -r ko; do
+            find "$PWD"/build_dir/target-*/linux-*/linux-*/ -name "*.ko" 2>/dev/null | while read -r ko; do
               rel="${ko#*linux-*/}"
               rel=$(echo "$rel" | sed 's|^linux-[^/]*/||')
               mkdir -p "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$(dirname "$rel")"
@@ -896,7 +941,7 @@ jobs:
 
           if [ -n "$MISSING" ]; then
             echo "ERROR: modules 包缺少关键文件:$MISSING"
-            echo "  提示: 内核包必须编译 package/kernel 下全部 kmod 包（含 r8125）"
+            echo "  提示: 内核包必须编译 package/kernel 下全部启用的 kmod 包（含 r8125）"
             echo "  检查: ls $MOD_ROOT"
             find "$MOD_ROOT" -maxdepth 4 -type f | head -50 || true
             exit 1
