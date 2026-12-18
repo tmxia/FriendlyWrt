@@ -394,7 +394,7 @@ jobs:
           ccache --zero-stats
           ccache -p 2>/dev/null | grep -E 'max_size|compression|hash_dir|sloppiness' || true
 
-      # ===== 核心修复 1：强制启用 r5s 必须的 kmod，defconfig 前后各确认 =====
+      # ===== 核心修复 1（本版收紧）：ccache 配置前移，defconfig 之后只读检查，不再改 .config =====
       - name: Prepare build configuration
         run: |
           cd /workdir/openwrt
@@ -413,29 +413,7 @@ jobs:
               echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
           done
 
-          echo ""
-          echo "=== [PRE-defconfig] r8125/dwmac/stmmac config 状态 ==="
-          grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none found)"
-
-          for k in kmod-r8125 kmod-dwmac-rk kmod-stmmac-core kmod-phy-realtek kmod-libphy kmod-mdio-devres; do
-            if grep -q "^# CONFIG_PACKAGE_${k} is not set" .config; then
-              sed -i "s/^# CONFIG_PACKAGE_${k} is not set/CONFIG_PACKAGE_${k}=y/" .config
-            elif grep -q "^CONFIG_PACKAGE_${k}=m" .config; then
-              sed -i "s/^CONFIG_PACKAGE_${k}=m/CONFIG_PACKAGE_${k}=y/" .config
-            elif ! grep -q "^CONFIG_PACKAGE_${k}=" .config; then
-              echo "CONFIG_PACKAGE_${k}=y" >> .config
-            fi
-          done
-
-          make defconfig
-
-          for k in kmod-r8125 kmod-dwmac-rk; do
-            if ! grep -q "^CONFIG_PACKAGE_${k}=y" .config; then
-              echo "::warning::${k} was removed by defconfig, force re-adding"
-              echo "CONFIG_PACKAGE_${k}=y" >> .config
-            fi
-          done
-
+          # ccache 配置前移（必须在 defconfig 之前，defconfig 之后不再改 .config 以避免 out-of-sync）
           if ! grep -q '^CONFIG_CCACHE=y' .config; then
             echo "CONFIG_CCACHE=y" >> .config
           fi
@@ -444,12 +422,28 @@ jobs:
             echo 'CONFIG_CCACHE_DIR="/workdir/ccache"' >> .config
 
           echo ""
+          echo "=== [PRE-defconfig] r8125/dwmac/stmmac config 状态 ==="
+          grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none found)"
+
+          make defconfig
+
+          echo ""
           echo "=== [POST-defconfig] r8125/dwmac/stmmac config 状态 ==="
           grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none)"
 
           echo ""
           echo "=== .config md5 ==="
           md5sum .config
+
+          echo ""
+          echo "=== 只读检查（不改 .config，保持与 tmp 同步）==="
+          for k in kmod-r8125 kmod-phy-realtek kmod-libphy kmod-stmmac-core kmod-dwmac-rk; do
+            if grep -q "^CONFIG_PACKAGE_${k}=[ym]" .config; then
+              echo "  OK: CONFIG_PACKAGE_${k} enabled"
+            else
+              echo "  (info): CONFIG_PACKAGE_${k} not set (may be builtin or unnecessary)"
+            fi
+          done
 
       - name: Compile base
         id: compile_base
@@ -556,7 +550,7 @@ jobs:
 
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ===== 核心修复 2：智能扫描 + 强制编译 r8125/r8168（双保险）=====
+      # ===== 核心修复 2：智能扫描 + 强制编译 r8125/r8168 =====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -671,7 +665,6 @@ jobs:
             fi
           done
 
-          # ===== install（失败时打印末尾日志，便于诊断）=====
           if [ -n "$KMOD_ENABLED_DIRS" ]; then
             echo "===== install enabled kmod packages ====="
             for d in $KMOD_ENABLED_DIRS; do
@@ -682,6 +675,8 @@ jobs:
                 echo "::warning::install failed: $d (rc=$rc)"
                 echo "  last 20 lines:"
                 tail -20 /tmp/kmod_one_install.log || true
+              else
+                echo "  ✓ $d installed"
               fi
             done
           fi
@@ -772,7 +767,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 核心修复 3：modules 来源优先 build_dir root + fallback 2 覆盖 out-of-tree + 手工 depmod + 校验策略 =====
+      # ===== 核心修复 3（本版升级）：depmod 优先 OpenWrt host；系统 depmod 过滤无害告警；modules.dep 内容检查 =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -966,10 +961,14 @@ jobs:
               cp "$ko" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$rel"
             done
 
+            # 顺便兜底拷贝 modules.order（若 build_dir 有）
+            MO=$(find "$PWD"/build_dir/target-*/linux-*/linux-*/ -maxdepth 1 -name "modules.order" 2>/dev/null | head -1)
+            [ -n "$MO" ] && cp "$MO" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/" 2>/dev/null || true
+
             depmod -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>/dev/null || true
           fi
 
-          # ===== 修复：modules.dep 缺失时手工生成 =====
+          # ===== depmod 手工补齐：优先 OpenWrt host depmod =====
           echo ""
           echo "===== depmod 手工补齐 ====="
           MOD_ROOT_TMP="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
@@ -977,13 +976,13 @@ jobs:
             if ! ls "$MOD_ROOT_TMP"/modules.dep* >/dev/null 2>&1; then
               echo "modules.dep missing, running depmod..."
 
-              SYS_DEPMOD=$(command -v depmod 2>/dev/null || true)
               DEPMOD=""
+              # 优先 OpenWrt host depmod（与 modules.builtin 短名格式兼容）
               for cand in \
-                "$SYS_DEPMOD" \
                 "$PWD/staging_dir/host/bin/depmod" \
+                "$PWD/staging_dir/host/sbin/depmod" \
                 "$(find "$PWD"/staging_dir/host -maxdepth 4 -name depmod -type f -executable 2>/dev/null | head -1)" \
-                "$(find "$PWD"/build_dir/host -maxdepth 4 -name depmod -type f -executable 2>/dev/null | head -1)"; do
+                "$(command -v depmod 2>/dev/null || true)"; do
                 if [ -n "$cand" ] && [ -x "$cand" ]; then
                   DEPMOD="$cand"
                   break
@@ -991,10 +990,13 @@ jobs:
               done
 
               if [ -z "$DEPMOD" ]; then
-                echo "::warning::depmod not found, cannot generate modules.dep"
+                echo "::warning::depmod not found"
               else
                 echo "  using depmod: $DEPMOD"
-                "$DEPMOD" -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>&1 | head -30 || true
+                # 系统 depmod 与 OpenWrt short-name modules.builtin 不兼容的报错为无害，过滤之
+                "$DEPMOD" -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>&1 \
+                  | grep -vE 'Invalid modules\.builtin line|could not open modules\.order' \
+                  | head -30 || true
               fi
 
               if ls "$MOD_ROOT_TMP"/modules.dep* >/dev/null 2>&1; then
@@ -1004,7 +1006,6 @@ jobs:
                 echo "::warning::depmod 后仍无 modules.dep，尝试从 build_dir 兜底复制"
                 FALLBACK_DEP=$(find "$PWD"/build_dir/target-*/linux-*/linux-*/ -maxdepth 1 -name "modules.dep" 2>/dev/null | head -1)
                 if [ -n "$FALLBACK_DEP" ]; then
-                  echo "  copying from $FALLBACK_DEP"
                   cp "$FALLBACK_DEP" "$MOD_ROOT_TMP/modules.dep"
                 else
                   echo "::warning::build_dir 中也没有 modules.dep"
@@ -1066,6 +1067,14 @@ jobs:
             find "$MOD_ROOT" -name '*r8125*' -o -name '*dwmac*' 2>/dev/null | head -20 || true
             exit 1
           fi
+
+          # 内容级检查：modules.dep 里必须包含 r8125.ko（只警告不阻断）
+          if [ -f "$MOD_ROOT/modules.dep" ] && ! grep -q 'r8125\.ko' "$MOD_ROOT/modules.dep"; then
+            echo "::warning::modules.dep 中未包含 r8125.ko（设备端 modprobe 可能失败，建议现场 depmod -a）"
+          else
+            echo "OK: modules.dep 含 r8125.ko"
+          fi
+
           echo "OK: modules 完整性校验通过"
 
           tar -czf "$OUT/modules-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/modules" .
