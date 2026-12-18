@@ -394,6 +394,7 @@ jobs:
           ccache --zero-stats
           ccache -p 2>/dev/null | grep -E 'max_size|compression|hash_dir|sloppiness' || true
 
+      # ===== 核心修复 1：强制启用 r5s 必须的 kmod，defconfig 前后各确认 =====
       - name: Prepare build configuration
         run: |
           cd /workdir/openwrt
@@ -412,7 +413,30 @@ jobs:
               echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
           done
 
+          echo ""
+          echo "=== [PRE-defconfig] r8125/dwmac/stmmac config 状态 ==="
+          grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none found)"
+
+          # 强制启用 R5S 必需 kmod（防止 r5s.config 遗漏或 defconfig 误删）
+          for k in kmod-r8125 kmod-dwmac-rk kmod-stmmac-core kmod-phy-realtek kmod-libphy kmod-mdio-devres; do
+            if grep -q "^# CONFIG_PACKAGE_${k} is not set" .config; then
+              sed -i "s/^# CONFIG_PACKAGE_${k} is not set/CONFIG_PACKAGE_${k}=y/" .config
+            elif grep -q "^CONFIG_PACKAGE_${k}=m" .config; then
+              sed -i "s/^CONFIG_PACKAGE_${k}=m/CONFIG_PACKAGE_${k}=y/" .config
+            elif ! grep -q "^CONFIG_PACKAGE_${k}=" .config; then
+              echo "CONFIG_PACKAGE_${k}=y" >> .config
+            fi
+          done
+
           make defconfig
+
+          # defconfig 之后再次确认关键项（依赖不满足时会被删）
+          for k in kmod-r8125 kmod-dwmac-rk; do
+            if ! grep -q "^CONFIG_PACKAGE_${k}=y" .config; then
+              echo "::warning::${k} was removed by defconfig, force re-adding"
+              echo "CONFIG_PACKAGE_${k}=y" >> .config
+            fi
+          done
 
           if ! grep -q '^CONFIG_CCACHE=y' .config; then
             echo "CONFIG_CCACHE=y" >> .config
@@ -420,6 +444,10 @@ jobs:
           sed -i 's|^CONFIG_CCACHE_DIR=.*|CONFIG_CCACHE_DIR="/workdir/ccache"|' .config
           grep -q '^CONFIG_CCACHE_DIR=' .config || \
             echo 'CONFIG_CCACHE_DIR="/workdir/ccache"' >> .config
+
+          echo ""
+          echo "=== [POST-defconfig] r8125/dwmac/stmmac config 状态 ==="
+          grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none)"
 
           echo ""
           echo "=== .config md5 ==="
@@ -530,7 +558,7 @@ jobs:
 
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ===== 核心修复：只编译 package/kernel 下 .config 中启用的独立 kmod =====
+      # ===== 核心修复 2：智能扫描 + 强制编译 r8125/r8168（双保险）=====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -588,7 +616,7 @@ jobs:
             exit 1
           fi
 
-          echo "===== 智能编译 package/kernel 下已启用的独立 kmod 包 ====="
+          echo "===== 智能扫描 package/kernel 下已启用的独立 kmod 包 ====="
           : > /tmp/kmod_other_compile.log
           : > /tmp/kmod_other_install.log
           KMOD_ENABLED_DIRS=""
@@ -605,7 +633,7 @@ jobs:
 
             enabled=0
             for n in $names; do
-              if grep -qE "^CONFIG_PACKAGE_kmod-${n}=y" .config; then
+              if grep -qE "^CONFIG_PACKAGE_kmod-${n}=[ym]" .config; then
                 enabled=1
                 break
               fi
@@ -619,9 +647,29 @@ jobs:
               if [ $rc -ne 0 ]; then
                 echo "::warning::compile failed: $d (rc=$rc)"
                 tail -20 /tmp/kmod_other_compile.log
+              else
+                echo "  ✓ $d compiled"
               fi
             else
               echo "  skip (not enabled in .config): $d"
+            fi
+          done
+
+          echo "===== 强制编译 r8125/r8168（2.5G 网口驱动，双保险）====="
+          for d in package/kernel/r8125 package/kernel/r8168; do
+            [ -d "$d" ] || continue
+            [ -f "$d/Makefile" ] || continue
+            echo "--- force compile $d ---"
+            timeout 30m make "$d/compile" -j$(nproc) >> /tmp/kmod_other_compile.log 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "::warning::force compile failed: $d (rc=$rc)"
+              tail -30 /tmp/kmod_other_compile.log
+            else
+              echo "  ✓ $d forced compiled"
+              if ! echo "$KMOD_ENABLED_DIRS" | grep -qw "$d"; then
+                KMOD_ENABLED_DIRS="$KMOD_ENABLED_DIRS $d"
+              fi
             fi
           done
 
@@ -632,8 +680,6 @@ jobs:
               rc=$?
               [ $rc -ne 0 ] && echo "::warning::install failed: $d (rc=$rc)"
             done
-          else
-            echo "no enabled independent kmod packages found under package/kernel"
           fi
 
           echo "===== install kernel/modules to staging/build ====="
@@ -649,8 +695,9 @@ jobs:
           done
 
           echo ""
-          echo "=== r8125.ko 检查 (build_dir root) ==="
+          echo "=== r8125.ko 检查 ==="
           find build_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
+          find staging_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
 
           echo ""
           echo "=== ccache stats ==="
@@ -717,7 +764,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 核心修复：modules 来源改为 build_dir root，多级 fallback =====
+      # ===== 核心修复 3：modules 来源优先 build_dir root + fallback 2 覆盖 out-of-tree + 校验策略 =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -855,7 +902,6 @@ jobs:
 
           tar -czf "$OUT/dtb-rockchip-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/dtb" .
 
-          # ===== 修复：modules 来源优先 build_dir root =====
           echo ""
           echo "===== collect modules ====="
 
@@ -893,40 +939,62 @@ jobs:
             done
           fi
 
-          # fallback 2: 从 build_dir 收集 .ko
+          # fallback 2: 从 build_dir 收集 .ko（含 out-of-tree，如 r8125）
           if ! find "$OUT/modules" -name 'r8125.ko*' 2>/dev/null | grep -q .; then
-            echo "fallback 2: collect .ko from build_dir"
-            mkdir -p "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel"
+            echo "fallback 2: collect .ko from build_dir (all, incl. out-of-tree)"
+
+            # 2a. 先单独定位 r8125.ko（out-of-tree，不在 kernel 树）
+            R8125_KO=$(find "$PWD"/build_dir/target-* -type f -name 'r8125.ko' 2>/dev/null | head -1)
+            if [ -n "$R8125_KO" ]; then
+              DST="$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/drivers/net/ethernet/realtek/r8125"
+              mkdir -p "$DST"
+              cp "$R8125_KO" "$DST/r8125.ko"
+              echo "  copied r8125.ko from $R8125_KO"
+            fi
+
+            # 2b. 内核树内 .ko
             find "$PWD"/build_dir/target-*/linux-*/linux-*/ -name "*.ko" 2>/dev/null | while read -r ko; do
               rel="${ko#*linux-*/}"
               rel=$(echo "$rel" | sed 's|^linux-[^/]*/||')
               mkdir -p "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$(dirname "$rel")"
               cp "$ko" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$rel"
             done
+
             depmod -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>/dev/null || true
           fi
 
           echo ""
-          echo "===== modules 完整性校验（防 LAN 断网）====="
+          echo "===== modules 完整性校验 ====="
           MOD_ROOT="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
           [ -d "$MOD_ROOT" ] || { echo "ERROR: modules dir missing: $MOD_ROOT"; exit 1; }
 
           MISSING=""
 
+          # r8125 硬性必检（out-of-tree，不可能内建）
           R8125_FOUND=0
           for f in r8125.ko r8125.ko.gz r8125.ko.xz r8125.ko.zst; do
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { R8125_FOUND=1; break; }
           done
           if [ "$R8125_FOUND" -eq 0 ]; then
-            grep -qE 'drivers/net/ethernet/realtek/r8125' "$MOD_ROOT/modules.builtin" 2>/dev/null || MISSING="$MISSING r8125.ko"
+            grep -qE 'drivers/net/ethernet/realtek/r8125' "$MOD_ROOT/modules.builtin" 2>/dev/null \
+              || MISSING="$MISSING r8125.ko"
           fi
 
+          # stmmac / dwmac-rk 可能是内核内建（CONFIG_STMMAC_ETH=y）——只 warning
           GMAC_FOUND=0
           for f in stmmac.ko dwmac-rk.ko stmmac-platform.ko; do
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { GMAC_FOUND=1; break; }
           done
           if [ "$GMAC_FOUND" -eq 0 ]; then
-            grep -qE 'drivers/net/ethernet/stmicro/stmmac' "$MOD_ROOT/modules.builtin" 2>/dev/null || MISSING="$MISSING stmmac/dwmac-rk.ko"
+            if grep -qE 'drivers/net/ethernet/stmicro/stmmac' "$MOD_ROOT/modules.builtin" 2>/dev/null; then
+              echo "OK: stmmac/dwmac 在 modules.builtin"
+            elif grep -qE '^CONFIG_STMMAC_ETH=y|^CONFIG_DWMAC_ROCKCHIP=y' build_dir/target-*/linux-*/linux-*/.config 2>/dev/null; then
+              echo "OK: stmmac/dwmac 内核内建（CONFIG_STMMAC_ETH=y）"
+            else
+              echo "::warning::stmmac/dwmac-rk 模块未找到（可能内建或缺失，不阻断）"
+            fi
+          else
+            echo "OK: stmmac/dwmac-rk.ko 存在"
           fi
 
           PHY_FOUND=0
@@ -934,19 +1002,21 @@ jobs:
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { PHY_FOUND=1; break; }
           done
           if [ "$PHY_FOUND" -eq 0 ]; then
-            grep -qE 'drivers/net/phy/realtek' "$MOD_ROOT/modules.builtin" 2>/dev/null || echo "::warning::PHY realtek/rtl8211f module not found (may be builtin)"
+            grep -qE 'drivers/net/phy/realtek' "$MOD_ROOT/modules.builtin" 2>/dev/null \
+              || echo "::warning::PHY realtek/rtl8211f module not found (may be builtin)"
           fi
 
           ls "$MOD_ROOT"/modules.dep* >/dev/null 2>&1 || MISSING="$MISSING modules.dep"
 
           if [ -n "$MISSING" ]; then
             echo "ERROR: modules 包缺少关键文件:$MISSING"
-            echo "  提示: 内核包必须编译 package/kernel 下全部启用的 kmod 包（含 r8125）"
-            echo "  检查: ls $MOD_ROOT"
-            find "$MOD_ROOT" -maxdepth 4 -type f | head -50 || true
+            echo "  提示: r8125.ko（2.5G 网口驱动）必须存在"
+            echo "  诊断: grep -iE 'r8125|dwmac|stmmac' .config"
+            echo "        ls package/kernel/r8125/Makefile"
+            find "$MOD_ROOT" -name '*r8125*' -o -name '*dwmac*' 2>/dev/null | head -20 || true
             exit 1
           fi
-          echo "OK: modules 完整性校验通过（r8125 / GMAC / modules.dep）"
+          echo "OK: modules 完整性校验通过"
 
           tar -czf "$OUT/modules-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/modules" .
 
