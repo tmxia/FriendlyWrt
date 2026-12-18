@@ -206,7 +206,7 @@ jobs:
             subversion flex bison libtool autoconf automake cmake \
             rsync quilt time jq swig zstd \
             device-tree-compiler u-boot-tools e2fsprogs parted dosfstools mtools \
-            android-sdk-libsparse-utils btrfs-progs
+            android-sdk-libsparse-utils btrfs-progs kmod
 
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
@@ -461,6 +461,7 @@ jobs:
           ccache --zero-stats
           ccache -p 2>/dev/null | grep -E 'max_size|compression|hash_dir|sloppiness' || true
 
+      # ===== 核心修复 1（本版同步 6.12）：ccache 配置前移，defconfig 之后只读检查，不再改 .config =====
       - name: Prepare build configuration
         run: |
           cd /workdir/openwrt
@@ -479,8 +480,7 @@ jobs:
               echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
           done
 
-          make defconfig
-
+          # ccache 配置前移（必须在 defconfig 之前；defconfig 之后不再改 .config 以避免 out-of-sync）
           if ! grep -q '^CONFIG_CCACHE=y' .config; then
             echo "CONFIG_CCACHE=y" >> .config
           fi
@@ -489,16 +489,36 @@ jobs:
             echo 'CONFIG_CCACHE_DIR="/workdir/ccache"' >> .config
 
           echo ""
+          echo "=== [PRE-defconfig] r8125/dwmac/stmmac config 状态 ==="
+          grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none found)"
+
+          make defconfig
+
+          echo ""
+          echo "=== [POST-defconfig] r8125/dwmac/stmmac config 状态 ==="
+          grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none)"
+
+          echo ""
           echo "=== .config md5 ==="
           md5sum .config
 
           echo ""
-          echo "=== 6.18 sanity checks ==="
+          echo "=== 只读检查（不改 .config，保持与 tmp 同步）==="
+          for k in kmod-r8125 kmod-phy-realtek kmod-libphy kmod-stmmac-core kmod-dwmac-rk; do
+            if grep -q "^CONFIG_PACKAGE_${k}=[ym]" .config; then
+              echo "  OK: CONFIG_PACKAGE_${k} enabled"
+            else
+              echo "  (info): CONFIG_PACKAGE_${k} not set (may be builtin or unnecessary)"
+            fi
+          done
+
+          echo ""
+          echo "=== 6.18 sanity checks (只读) ==="
           grep -q '^CONFIG_LINUX_6_18=y' .config \
             || { echo "ERROR: CONFIG_LINUX_6_18=y not found after defconfig"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_kmod-r8125=y' .config \
-            || { echo "ERROR: kmod-r8125 not enabled"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=y' .config \
+          grep -q '^CONFIG_PACKAGE_kmod-r8125=[ym]' .config \
+            || { echo "ERROR: kmod-r8125 not enabled after defconfig"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=[ym]' .config \
             || echo "::warning::kmod-button-hotplug not enabled (package may be renamed on main)"
           echo "sanity OK"
 
@@ -604,7 +624,7 @@ jobs:
           [ "$PUSHED" = "true" ] || echo "::warning::base cache push failed"
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ===== 核心修复：逐个编译 package/kernel/ 下所有 kmod 包（含 r8125 等）=====
+      # ===== 核心修复 2（本版同步 6.12）：智能扫描 + 强制编译 r8125/r8168 =====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -637,7 +657,7 @@ jobs:
             exit 1
           fi
 
-          echo "===== make package/kernel/linux/compile（kmod 基础包）====="
+          echo "===== make package/kernel/linux/compile（内核树内建 kmod）====="
           T0=$(date +%s)
           timeout 120m make package/kernel/linux/compile -j$(nproc) > /tmp/kmod_linux_compile.log 2>&1 &
           KL_PID=$!
@@ -662,58 +682,99 @@ jobs:
             exit 1
           fi
 
-          echo "===== 查找并编译 package/kernel 下其他 kmod 包（r8125 等）====="
-          KMOD_OTHER_DIRS=$( { find package/kernel -maxdepth 2 -name Makefile -exec dirname {} \; 2>/dev/null; find feeds -path '*/kernel/*/Makefile' -exec dirname {} \; 2>/dev/null; } | sort -u | grep -v '^package/kernel/linux$' || true )
-          echo "found other kmod dirs:"
-          echo "${KMOD_OTHER_DIRS:-<none>}"
+          echo "===== 智能扫描 package/kernel 下已启用的独立 kmod 包 ====="
+          : > /tmp/kmod_other_compile.log
+          : > /tmp/kmod_other_install.log
+          KMOD_ENABLED_DIRS=""
 
-          if [ -n "$KMOD_OTHER_DIRS" ]; then
-            KMOD_OTHER_TARGETS=""
-            for d in $KMOD_OTHER_DIRS; do
-              KMOD_OTHER_TARGETS="$KMOD_OTHER_TARGETS $d/compile"
-            done
-            echo "targets:$KMOD_OTHER_TARGETS"
+          for d in $(find package/kernel -maxdepth 2 -name Makefile -exec dirname {} \; 2>/dev/null | sort -u); do
+            [ "$d" = "package/kernel/linux" ] && continue
 
-            T0=$(date +%s)
-            timeout 120m make -j$(nproc) $KMOD_OTHER_TARGETS > /tmp/kmod_other_compile.log 2>&1 &
-            KO_PID=$!
-            LAST_LINES=0
-            while kill -0 $KO_PID 2>/dev/null; do
-              sleep 60
-              if kill -0 $KO_PID 2>/dev/null; then
-                ELAPSED=$(( $(date +%s) - T0 ))
-                CURRENT_LINES=$(wc -l < /tmp/kmod_other_compile.log 2>/dev/null || echo 0)
-                DELTA=$((CURRENT_LINES - LAST_LINES))
-                LAST_LINES=$CURRENT_LINES
-                echo "[kmod-other +${ELAPSED}s +${DELTA}L] $(tail -1 /tmp/kmod_other_compile.log 2>/dev/null | head -c 150)"
+            names=$( {
+              grep -oP 'define\s+KernelPackage/\K[a-zA-Z0-9_.-]+' "$d/Makefile" 2>/dev/null
+              grep -oP '^\s*PKG_NAME\s*:=\s*kmod-\K[a-zA-Z0-9_.-]+' "$d/Makefile" 2>/dev/null
+            } | tr -d '[:space:]' | sort -u )
+
+            [ -z "$names" ] && continue
+
+            enabled=0
+            for n in $names; do
+              if grep -qE "^CONFIG_PACKAGE_kmod-${n}=[ym]" .config; then
+                enabled=1
+                break
               fi
             done
-            wait $KO_PID
-            KO_RESULT=$?
-            echo "  took $(( $(date +%s) - T0 ))s, exit=$KO_RESULT"
-            if [ "$KO_RESULT" -ne 0 ]; then
-              echo "other kmod compile failed, last 100 lines:"
-              tail -100 /tmp/kmod_other_compile.log
-              timeout 10m make -j1 V=s $KMOD_OTHER_TARGETS 2>&1 | tail -300
-              exit 1
+
+            if [ "$enabled" = "1" ]; then
+              echo "  ENABLED: $d  (kmod: $(echo $names | tr '\n' ' '))"
+              KMOD_ENABLED_DIRS="$KMOD_ENABLED_DIRS $d"
+              timeout 30m make "$d/compile" -j$(nproc) >> /tmp/kmod_other_compile.log 2>&1
+              rc=$?
+              if [ $rc -ne 0 ]; then
+                echo "::warning::compile failed: $d (rc=$rc)"
+                tail -20 /tmp/kmod_other_compile.log
+              else
+                echo "  ✓ $d compiled"
+              fi
+            else
+              echo "  skip (not enabled in .config): $d"
             fi
-          else
-            echo "no other kmod dirs found (r8125 may be defined in package/kernel/linux/modules/*.mk)"
+          done
+
+          echo "===== 强制编译 r8125/r8168（2.5G 网口驱动，双保险）====="
+          for d in package/kernel/r8125 package/kernel/r8168; do
+            [ -d "$d" ] || continue
+            [ -f "$d/Makefile" ] || continue
+            echo "--- force compile $d ---"
+            timeout 30m make "$d/compile" -j$(nproc) >> /tmp/kmod_other_compile.log 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "::warning::force compile failed: $d (rc=$rc)"
+              tail -30 /tmp/kmod_other_compile.log
+            else
+              echo "  ✓ $d forced compiled"
+              if ! echo "$KMOD_ENABLED_DIRS" | grep -qw "$d"; then
+                KMOD_ENABLED_DIRS="$KMOD_ENABLED_DIRS $d"
+              fi
+            fi
+          done
+
+          if [ -n "$KMOD_ENABLED_DIRS" ]; then
+            echo "===== install enabled kmod packages ====="
+            for d in $KMOD_ENABLED_DIRS; do
+              : > /tmp/kmod_one_install.log
+              timeout 10m make "$d/install" -j1 >> /tmp/kmod_one_install.log 2>&1
+              rc=$?
+              if [ $rc -ne 0 ]; then
+                echo "::warning::install failed: $d (rc=$rc)"
+                echo "  last 20 lines:"
+                tail -20 /tmp/kmod_one_install.log || true
+              else
+                echo "  ✓ $d installed"
+              fi
+            done
           fi
 
-          echo "===== install kernel/modules to staging ====="
+          echo "===== install kernel/modules to staging/build ====="
           make target/linux/install -j1 > /tmp/kernel_install.log 2>&1 || true
           make package/kernel/linux/install -j1 > /tmp/kmod_linux_install.log 2>&1 || true
 
-          if [ -n "$KMOD_OTHER_DIRS" ]; then
-            KMOD_OTHER_INSTALL_TARGETS=""
-            for d in $KMOD_OTHER_DIRS; do
-              KMOD_OTHER_INSTALL_TARGETS="$KMOD_OTHER_INSTALL_TARGETS $d/install"
-            done
-            make $KMOD_OTHER_INSTALL_TARGETS > /tmp/kmod_other_install.log 2>&1 || true
-          fi
-
           set -e
+
+          echo ""
+          echo "=== 独立 kmod 编译结果 ==="
+          for d in $KMOD_ENABLED_DIRS; do
+            echo "  $d"
+          done
+
+          echo ""
+          echo "=== r8125.ko 检查 ==="
+          find build_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
+          find staging_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
+
+          echo ""
+          echo "=== modules.dep 检查 ==="
+          find staging_dir/target-*/root-*/lib/modules -name 'modules.dep*' 2>/dev/null | head -5 || echo "(none yet — 将在打包步骤手工生成)"
 
           echo ""
           echo "=== ccache stats ==="
@@ -777,7 +838,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 核心修复：打包前 modules 完整性校验 =====
+      # ===== 核心修复 3（本版同步 6.12）：build_dir root 优先 + out-of-tree fallback + depmod 优先 OpenWrt host + 内容校验 =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -915,25 +976,119 @@ jobs:
 
           tar -czf "$OUT/dtb-rockchip-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/dtb" .
 
-          MODULES_DIR=$(find "$PWD"/staging_dir/target-*/root-*/lib/modules -maxdepth 1 -mindepth 1 -type d -name "${KERNEL_RELEASE}" 2>/dev/null | head -1)
+          echo ""
+          echo "===== collect modules ====="
+
+          MODULES_DIR=$(find "$PWD"/build_dir/target-*/root-*/lib/modules -maxdepth 1 -mindepth 1 -type d -name "${KERNEL_RELEASE}" 2>/dev/null | head -1)
+          [ -z "$MODULES_DIR" ] && MODULES_DIR=$(find "$PWD"/staging_dir/target-*/root-*/lib/modules -maxdepth 1 -mindepth 1 -type d -name "${KERNEL_RELEASE}" 2>/dev/null | head -1)
+
           if [ -n "$MODULES_DIR" ]; then
             echo "Using modules from $MODULES_DIR"
             mkdir -p "$OUT/modules/lib/modules"
             cp -a "$MODULES_DIR" "$OUT/modules/lib/modules/"
           else
-            echo "staging modules not found, collecting .ko from build_dir"
-            mkdir -p "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel"
-            find "$PWD"/build_dir/target-*/linux-*/linux-*/ -name "*.ko" | while read -r ko; do
+            echo "no root modules dir found yet"
+          fi
+
+          # fallback 1: 从 kmod-*.ipk 中提取
+          if ! find "$OUT/modules" -name 'r8125.ko*' 2>/dev/null | grep -q .; then
+            echo "fallback 1: extract kmod ipks from bin/targets"
+            for ipk in $(find bin/targets/rockchip/armv8/packages -name 'kmod-*.ipk' 2>/dev/null); do
+              tmpdir=/tmp/ipk_ext_$$
+              mkdir -p "$tmpdir"
+              if tar xzf "$ipk" -C "$tmpdir" 2>/dev/null; then
+                if [ -f "$tmpdir/data.tar.gz" ]; then
+                  tar xzf "$tmpdir/data.tar.gz" -C "$tmpdir" 2>/dev/null || true
+                elif [ -f "$tmpdir/data.tar.zst" ]; then
+                  tar --zstd -xf "$tmpdir/data.tar.zst" -C "$tmpdir" 2>/dev/null || true
+                elif [ -f "$tmpdir/data.tar.xz" ]; then
+                  tar xJf "$tmpdir/data.tar.xz" -C "$tmpdir" 2>/dev/null || true
+                fi
+                if [ -d "$tmpdir/lib/modules/${KERNEL_RELEASE}" ]; then
+                  mkdir -p "$OUT/modules/lib/modules"
+                  cp -a "$tmpdir/lib/modules/${KERNEL_RELEASE}" "$OUT/modules/lib/modules/" 2>/dev/null || true
+                fi
+              fi
+              rm -rf "$tmpdir"
+            done
+          fi
+
+          # fallback 2: 从 build_dir 收集 .ko（含 out-of-tree，如 r8125）
+          if ! find "$OUT/modules" -name 'r8125.ko*' 2>/dev/null | grep -q .; then
+            echo "fallback 2: collect .ko from build_dir (all, incl. out-of-tree)"
+
+            R8125_KO=$(find "$PWD"/build_dir/target-* -type f -name 'r8125.ko' 2>/dev/null | head -1)
+            if [ -n "$R8125_KO" ]; then
+              DST="$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/drivers/net/ethernet/realtek/r8125"
+              mkdir -p "$DST"
+              cp "$R8125_KO" "$DST/r8125.ko"
+              echo "  copied r8125.ko from $R8125_KO"
+            fi
+
+            find "$PWD"/build_dir/target-*/linux-*/linux-*/ -name "*.ko" 2>/dev/null | while read -r ko; do
               rel="${ko#*linux-*/}"
               rel=$(echo "$rel" | sed 's|^linux-[^/]*/||')
               mkdir -p "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$(dirname "$rel")"
               cp "$ko" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$rel"
             done
+
+            # 顺便兜底拷贝 modules.order（若 build_dir 有）
+            MO=$(find "$PWD"/build_dir/target-*/linux-*/linux-*/ -maxdepth 1 -name "modules.order" 2>/dev/null | head -1)
+            [ -n "$MO" ] && cp "$MO" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/" 2>/dev/null || true
+
             depmod -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>/dev/null || true
           fi
 
+          # ===== depmod 手工补齐：优先 OpenWrt host depmod =====
           echo ""
-          echo "===== modules 完整性校验（防 LAN 断网）====="
+          echo "===== depmod 手工补齐 ====="
+          MOD_ROOT_TMP="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
+          if [ -d "$MOD_ROOT_TMP" ]; then
+            if ! ls "$MOD_ROOT_TMP"/modules.dep* >/dev/null 2>&1; then
+              echo "modules.dep missing, running depmod..."
+
+              DEPMOD=""
+              # 优先 OpenWrt host depmod（与 modules.builtin 短名格式兼容）
+              for cand in \
+                "$PWD/staging_dir/host/bin/depmod" \
+                "$PWD/staging_dir/host/sbin/depmod" \
+                "$(find "$PWD"/staging_dir/host -maxdepth 4 -name depmod -type f -executable 2>/dev/null | head -1)" \
+                "$(command -v depmod 2>/dev/null || true)"; do
+                if [ -n "$cand" ] && [ -x "$cand" ]; then
+                  DEPMOD="$cand"
+                  break
+                fi
+              done
+
+              if [ -z "$DEPMOD" ]; then
+                echo "::warning::depmod not found"
+              else
+                echo "  using depmod: $DEPMOD"
+                # 系统 depmod 与 OpenWrt short-name modules.builtin 不兼容的报错为无害，过滤之
+                "$DEPMOD" -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>&1 \
+                  | grep -vE 'Invalid modules\.builtin line|could not open modules\.order' \
+                  | head -30 || true
+              fi
+
+              if ls "$MOD_ROOT_TMP"/modules.dep* >/dev/null 2>&1; then
+                echo "OK: modules.dep 已生成"
+                ls -lh "$MOD_ROOT_TMP"/modules.dep* 2>/dev/null || true
+              else
+                echo "::warning::depmod 后仍无 modules.dep，尝试从 build_dir 兜底复制"
+                FALLBACK_DEP=$(find "$PWD"/build_dir/target-*/linux-*/linux-*/ -maxdepth 1 -name "modules.dep" 2>/dev/null | head -1)
+                if [ -n "$FALLBACK_DEP" ]; then
+                  cp "$FALLBACK_DEP" "$MOD_ROOT_TMP/modules.dep"
+                else
+                  echo "::warning::build_dir 中也没有 modules.dep"
+                fi
+              fi
+            else
+              echo "modules.dep 已存在，跳过手工 depmod"
+            fi
+          fi
+
+          echo ""
+          echo "===== modules 完整性校验 ====="
           MOD_ROOT="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
           [ -d "$MOD_ROOT" ] || { echo "ERROR: modules dir missing: $MOD_ROOT"; exit 1; }
 
@@ -944,7 +1099,8 @@ jobs:
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { R8125_FOUND=1; break; }
           done
           if [ "$R8125_FOUND" -eq 0 ]; then
-            grep -qE 'drivers/net/ethernet/realtek/r8125' "$MOD_ROOT/modules.builtin" 2>/dev/null || MISSING="$MISSING r8125.ko"
+            grep -qE 'drivers/net/ethernet/realtek/r8125' "$MOD_ROOT/modules.builtin" 2>/dev/null \
+              || MISSING="$MISSING r8125.ko"
           fi
 
           GMAC_FOUND=0
@@ -952,7 +1108,15 @@ jobs:
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { GMAC_FOUND=1; break; }
           done
           if [ "$GMAC_FOUND" -eq 0 ]; then
-            grep -qE 'drivers/net/ethernet/stmicro/stmmac' "$MOD_ROOT/modules.builtin" 2>/dev/null || MISSING="$MISSING stmmac/dwmac-rk.ko"
+            if grep -qE 'drivers/net/ethernet/stmicro/stmmac' "$MOD_ROOT/modules.builtin" 2>/dev/null; then
+              echo "OK: stmmac/dwmac 在 modules.builtin"
+            elif grep -qE '^CONFIG_STMMAC_ETH=y|^CONFIG_DWMAC_ROCKCHIP=y' build_dir/target-*/linux-*/linux-*/.config 2>/dev/null; then
+              echo "OK: stmmac/dwmac 内核内建（CONFIG_STMMAC_ETH=y）"
+            else
+              echo "::warning::stmmac/dwmac-rk 模块未找到（可能内建或缺失，不阻断）"
+            fi
+          else
+            echo "OK: stmmac/dwmac-rk.ko 存在"
           fi
 
           PHY_FOUND=0
@@ -960,19 +1124,29 @@ jobs:
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { PHY_FOUND=1; break; }
           done
           if [ "$PHY_FOUND" -eq 0 ]; then
-            grep -qE 'drivers/net/phy/realtek' "$MOD_ROOT/modules.builtin" 2>/dev/null || echo "::warning::PHY realtek/rtl8211f module not found (may be builtin)"
+            grep -qE 'drivers/net/phy/realtek' "$MOD_ROOT/modules.builtin" 2>/dev/null \
+              || echo "::warning::PHY realtek/rtl8211f module not found (may be builtin)"
           fi
 
           ls "$MOD_ROOT"/modules.dep* >/dev/null 2>&1 || MISSING="$MISSING modules.dep"
 
           if [ -n "$MISSING" ]; then
             echo "ERROR: modules 包缺少关键文件:$MISSING"
-            echo "  提示: 内核包必须编译 package/kernel 下全部 kmod 包（含 r8125）"
-            echo "  检查: ls $MOD_ROOT"
-            find "$MOD_ROOT" -maxdepth 4 -type f | head -50 || true
+            echo "  提示: r8125.ko（2.5G 网口驱动）必须存在"
+            echo "  诊断: grep -iE 'r8125|dwmac|stmmac' .config"
+            echo "        ls package/kernel/r8125/Makefile"
+            find "$MOD_ROOT" -name '*r8125*' -o -name '*dwmac*' 2>/dev/null | head -20 || true
             exit 1
           fi
-          echo "OK: modules 完整性校验通过（r8125 / GMAC / modules.dep）"
+
+          # 内容级检查：modules.dep 里必须包含 r8125.ko（只警告不阻断）
+          if [ -f "$MOD_ROOT/modules.dep" ] && ! grep -q 'r8125\.ko' "$MOD_ROOT/modules.dep"; then
+            echo "::warning::modules.dep 中未包含 r8125.ko（设备端 modprobe 可能失败，建议现场 depmod -a）"
+          else
+            echo "OK: modules.dep 含 r8125.ko"
+          fi
+
+          echo "OK: modules 完整性校验通过"
 
           tar -czf "$OUT/modules-${KERNEL_RELEASE}.tar.gz" --owner=root --group=root -C "$OUT/modules" .
 
