@@ -530,7 +530,7 @@ jobs:
 
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ===== 修复点 1：编译 package/kernel 下全部 kmod 包（含 r8125）=====
+      # ===== 核心修复：逐个编译 package/kernel/ 下所有 kmod 包（含 r8125 等）=====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -563,34 +563,81 @@ jobs:
             exit 1
           fi
 
-          echo "===== make package/kernel/compile（全部 kmod 包：linux + r8125 等）====="
+          echo "===== make package/kernel/linux/compile（kmod 基础包）====="
           T0=$(date +%s)
-          timeout 120m make package/kernel/compile -j$(nproc) > /tmp/kmod_compile.log 2>&1 &
-          KMOD_PID=$!
+          timeout 120m make package/kernel/linux/compile -j$(nproc) > /tmp/kmod_linux_compile.log 2>&1 &
+          KL_PID=$!
           LAST_LINES=0
-          while kill -0 $KMOD_PID 2>/dev/null; do
+          while kill -0 $KL_PID 2>/dev/null; do
             sleep 60
-            if kill -0 $KMOD_PID 2>/dev/null; then
+            if kill -0 $KL_PID 2>/dev/null; then
               ELAPSED=$(( $(date +%s) - T0 ))
-              CURRENT_LINES=$(wc -l < /tmp/kmod_compile.log 2>/dev/null || echo 0)
+              CURRENT_LINES=$(wc -l < /tmp/kmod_linux_compile.log 2>/dev/null || echo 0)
               DELTA=$((CURRENT_LINES - LAST_LINES))
               LAST_LINES=$CURRENT_LINES
-              echo "[kmod +${ELAPSED}s +${DELTA}L] $(tail -1 /tmp/kmod_compile.log 2>/dev/null | head -c 150)"
+              echo "[kmod-linux +${ELAPSED}s +${DELTA}L] $(tail -1 /tmp/kmod_linux_compile.log 2>/dev/null | head -c 150)"
             fi
           done
-          wait $KMOD_PID
-          KMOD_RESULT=$?
-          echo "  took $(( $(date +%s) - T0 ))s, exit=$KMOD_RESULT"
-          if [ "$KMOD_RESULT" -ne 0 ]; then
-            echo "kmod compile failed, last 100 lines:"
-            tail -100 /tmp/kmod_compile.log
-            timeout 10m make package/kernel/compile -j1 V=s 2>&1 | tail -300
+          wait $KL_PID
+          KL_RESULT=$?
+          echo "  took $(( $(date +%s) - T0 ))s, exit=$KL_RESULT"
+          if [ "$KL_RESULT" -ne 0 ]; then
+            echo "package/kernel/linux compile failed, last 100 lines:"
+            tail -100 /tmp/kmod_linux_compile.log
+            timeout 10m make package/kernel/linux/compile -j1 V=s 2>&1 | tail -300
             exit 1
+          fi
+
+          echo "===== 查找并编译 package/kernel 下其他 kmod 包（r8125 等）====="
+          KMOD_OTHER_DIRS=$( { find package/kernel -maxdepth 2 -name Makefile -exec dirname {} \; 2>/dev/null; find feeds -path '*/kernel/*/Makefile' -exec dirname {} \; 2>/dev/null; } | sort -u | grep -v '^package/kernel/linux$' || true )
+          echo "found other kmod dirs:"
+          echo "${KMOD_OTHER_DIRS:-<none>}"
+
+          if [ -n "$KMOD_OTHER_DIRS" ]; then
+            KMOD_OTHER_TARGETS=""
+            for d in $KMOD_OTHER_DIRS; do
+              KMOD_OTHER_TARGETS="$KMOD_OTHER_TARGETS $d/compile"
+            done
+            echo "targets:$KMOD_OTHER_TARGETS"
+
+            T0=$(date +%s)
+            timeout 120m make -j$(nproc) $KMOD_OTHER_TARGETS > /tmp/kmod_other_compile.log 2>&1 &
+            KO_PID=$!
+            LAST_LINES=0
+            while kill -0 $KO_PID 2>/dev/null; do
+              sleep 60
+              if kill -0 $KO_PID 2>/dev/null; then
+                ELAPSED=$(( $(date +%s) - T0 ))
+                CURRENT_LINES=$(wc -l < /tmp/kmod_other_compile.log 2>/dev/null || echo 0)
+                DELTA=$((CURRENT_LINES - LAST_LINES))
+                LAST_LINES=$CURRENT_LINES
+                echo "[kmod-other +${ELAPSED}s +${DELTA}L] $(tail -1 /tmp/kmod_other_compile.log 2>/dev/null | head -c 150)"
+              fi
+            done
+            wait $KO_PID
+            KO_RESULT=$?
+            echo "  took $(( $(date +%s) - T0 ))s, exit=$KO_RESULT"
+            if [ "$KO_RESULT" -ne 0 ]; then
+              echo "other kmod compile failed, last 100 lines:"
+              tail -100 /tmp/kmod_other_compile.log
+              timeout 10m make -j1 V=s $KMOD_OTHER_TARGETS 2>&1 | tail -300
+              exit 1
+            fi
+          else
+            echo "no other kmod dirs found (r8125 may be defined in package/kernel/linux/modules/*.mk)"
           fi
 
           echo "===== install kernel/modules to staging ====="
           make target/linux/install -j1 > /tmp/kernel_install.log 2>&1 || true
-          make package/kernel/install -j1 > /tmp/kmod_install.log 2>&1 || true
+          make package/kernel/linux/install -j1 > /tmp/kmod_linux_install.log 2>&1 || true
+
+          if [ -n "$KMOD_OTHER_DIRS" ]; then
+            KMOD_OTHER_INSTALL_TARGETS=""
+            for d in $KMOD_OTHER_DIRS; do
+              KMOD_OTHER_INSTALL_TARGETS="$KMOD_OTHER_INSTALL_TARGETS $d/install"
+            done
+            make $KMOD_OTHER_INSTALL_TARGETS > /tmp/kmod_other_install.log 2>&1 || true
+          fi
 
           set -e
 
@@ -659,7 +706,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 修复点 2：打包前做 modules 完整性校验 =====
+      # ===== 核心修复：打包前 modules 完整性校验 =====
       - name: Package kernel upgrade files
         id: package
         run: |
