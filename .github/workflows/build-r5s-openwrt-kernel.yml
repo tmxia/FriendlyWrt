@@ -140,7 +140,7 @@ jobs:
             subversion flex bison libtool autoconf automake cmake \
             rsync quilt time jq swig zstd \
             device-tree-compiler u-boot-tools e2fsprogs parted dosfstools mtools \
-            android-sdk-libsparse-utils btrfs-progs
+            android-sdk-libsparse-utils btrfs-progs kmod
 
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
@@ -417,7 +417,6 @@ jobs:
           echo "=== [PRE-defconfig] r8125/dwmac/stmmac config 状态 ==="
           grep -iE 'r8125|dwmac|stmmac|phy-realtek|libphy' .config || echo "(none found)"
 
-          # 强制启用 R5S 必需 kmod（防止 r5s.config 遗漏或 defconfig 误删）
           for k in kmod-r8125 kmod-dwmac-rk kmod-stmmac-core kmod-phy-realtek kmod-libphy kmod-mdio-devres; do
             if grep -q "^# CONFIG_PACKAGE_${k} is not set" .config; then
               sed -i "s/^# CONFIG_PACKAGE_${k} is not set/CONFIG_PACKAGE_${k}=y/" .config
@@ -430,7 +429,6 @@ jobs:
 
           make defconfig
 
-          # defconfig 之后再次确认关键项（依赖不满足时会被删）
           for k in kmod-r8125 kmod-dwmac-rk; do
             if ! grep -q "^CONFIG_PACKAGE_${k}=y" .config; then
               echo "::warning::${k} was removed by defconfig, force re-adding"
@@ -673,12 +671,18 @@ jobs:
             fi
           done
 
+          # ===== install（失败时打印末尾日志，便于诊断）=====
           if [ -n "$KMOD_ENABLED_DIRS" ]; then
             echo "===== install enabled kmod packages ====="
             for d in $KMOD_ENABLED_DIRS; do
-              timeout 10m make "$d/install" -j1 >> /tmp/kmod_other_install.log 2>&1
+              : > /tmp/kmod_one_install.log
+              timeout 10m make "$d/install" -j1 >> /tmp/kmod_one_install.log 2>&1
               rc=$?
-              [ $rc -ne 0 ] && echo "::warning::install failed: $d (rc=$rc)"
+              if [ $rc -ne 0 ]; then
+                echo "::warning::install failed: $d (rc=$rc)"
+                echo "  last 20 lines:"
+                tail -20 /tmp/kmod_one_install.log || true
+              fi
             done
           fi
 
@@ -698,6 +702,10 @@ jobs:
           echo "=== r8125.ko 检查 ==="
           find build_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
           find staging_dir/target-*/root-*/lib/modules -name 'r8125.ko*' 2>/dev/null | head -5 || true
+
+          echo ""
+          echo "=== modules.dep 检查 ==="
+          find staging_dir/target-*/root-*/lib/modules -name 'modules.dep*' 2>/dev/null | head -5 || echo "(none yet — 将在打包步骤手工生成)"
 
           echo ""
           echo "=== ccache stats ==="
@@ -764,7 +772,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 核心修复 3：modules 来源优先 build_dir root + fallback 2 覆盖 out-of-tree + 校验策略 =====
+      # ===== 核心修复 3：modules 来源优先 build_dir root + fallback 2 覆盖 out-of-tree + 手工 depmod + 校验策略 =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -943,7 +951,6 @@ jobs:
           if ! find "$OUT/modules" -name 'r8125.ko*' 2>/dev/null | grep -q .; then
             echo "fallback 2: collect .ko from build_dir (all, incl. out-of-tree)"
 
-            # 2a. 先单独定位 r8125.ko（out-of-tree，不在 kernel 树）
             R8125_KO=$(find "$PWD"/build_dir/target-* -type f -name 'r8125.ko' 2>/dev/null | head -1)
             if [ -n "$R8125_KO" ]; then
               DST="$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/drivers/net/ethernet/realtek/r8125"
@@ -952,7 +959,6 @@ jobs:
               echo "  copied r8125.ko from $R8125_KO"
             fi
 
-            # 2b. 内核树内 .ko
             find "$PWD"/build_dir/target-*/linux-*/linux-*/ -name "*.ko" 2>/dev/null | while read -r ko; do
               rel="${ko#*linux-*/}"
               rel=$(echo "$rel" | sed 's|^linux-[^/]*/||')
@@ -963,6 +969,52 @@ jobs:
             depmod -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>/dev/null || true
           fi
 
+          # ===== 修复：modules.dep 缺失时手工生成 =====
+          echo ""
+          echo "===== depmod 手工补齐 ====="
+          MOD_ROOT_TMP="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
+          if [ -d "$MOD_ROOT_TMP" ]; then
+            if ! ls "$MOD_ROOT_TMP"/modules.dep* >/dev/null 2>&1; then
+              echo "modules.dep missing, running depmod..."
+
+              SYS_DEPMOD=$(command -v depmod 2>/dev/null || true)
+              DEPMOD=""
+              for cand in \
+                "$SYS_DEPMOD" \
+                "$PWD/staging_dir/host/bin/depmod" \
+                "$(find "$PWD"/staging_dir/host -maxdepth 4 -name depmod -type f -executable 2>/dev/null | head -1)" \
+                "$(find "$PWD"/build_dir/host -maxdepth 4 -name depmod -type f -executable 2>/dev/null | head -1)"; do
+                if [ -n "$cand" ] && [ -x "$cand" ]; then
+                  DEPMOD="$cand"
+                  break
+                fi
+              done
+
+              if [ -z "$DEPMOD" ]; then
+                echo "::warning::depmod not found, cannot generate modules.dep"
+              else
+                echo "  using depmod: $DEPMOD"
+                "$DEPMOD" -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>&1 | head -30 || true
+              fi
+
+              if ls "$MOD_ROOT_TMP"/modules.dep* >/dev/null 2>&1; then
+                echo "OK: modules.dep 已生成"
+                ls -lh "$MOD_ROOT_TMP"/modules.dep* 2>/dev/null || true
+              else
+                echo "::warning::depmod 后仍无 modules.dep，尝试从 build_dir 兜底复制"
+                FALLBACK_DEP=$(find "$PWD"/build_dir/target-*/linux-*/linux-*/ -maxdepth 1 -name "modules.dep" 2>/dev/null | head -1)
+                if [ -n "$FALLBACK_DEP" ]; then
+                  echo "  copying from $FALLBACK_DEP"
+                  cp "$FALLBACK_DEP" "$MOD_ROOT_TMP/modules.dep"
+                else
+                  echo "::warning::build_dir 中也没有 modules.dep"
+                fi
+              fi
+            else
+              echo "modules.dep 已存在，跳过手工 depmod"
+            fi
+          fi
+
           echo ""
           echo "===== modules 完整性校验 ====="
           MOD_ROOT="$OUT/modules/lib/modules/${KERNEL_RELEASE}"
@@ -970,7 +1022,6 @@ jobs:
 
           MISSING=""
 
-          # r8125 硬性必检（out-of-tree，不可能内建）
           R8125_FOUND=0
           for f in r8125.ko r8125.ko.gz r8125.ko.xz r8125.ko.zst; do
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { R8125_FOUND=1; break; }
@@ -980,7 +1031,6 @@ jobs:
               || MISSING="$MISSING r8125.ko"
           fi
 
-          # stmmac / dwmac-rk 可能是内核内建（CONFIG_STMMAC_ETH=y）——只 warning
           GMAC_FOUND=0
           for f in stmmac.ko dwmac-rk.ko stmmac-platform.ko; do
             find "$MOD_ROOT" -type f -name "$f" 2>/dev/null | grep -q . && { GMAC_FOUND=1; break; }
