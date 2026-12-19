@@ -114,10 +114,22 @@ jobs:
           sed -i '/^CONFIG_GCC_VERSION=/d' "$CFG"
           sed -i 's/^CONFIG_DEFAULT_kmod-gpio-button-hotplug=y/CONFIG_DEFAULT_kmod-button-hotplug=y/' "$CFG"
           sed -i 's/^CONFIG_PACKAGE_kmod-gpio-button-hotplug=y/CONFIG_PACKAGE_kmod-button-hotplug=y/' "$CFG"
+
+          # 防止 append 粘行：若文件末尾缺少换行，补一个
+          if [ -s "$CFG" ] && [ "$(tail -c 1 "$CFG" | wc -l)" -eq 0 ]; then
+            printf '\n' >> "$CFG"
+          fi
+
           grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=y' "$CFG" \
             || echo 'CONFIG_PACKAGE_kmod-button-hotplug=y' >> "$CFG"
           grep -q '^CONFIG_PACKAGE_kmod-input-adc-keys=y' "$CFG" \
             || echo 'CONFIG_PACKAGE_kmod-input-adc-keys=y' >> "$CFG"
+
+          # 严格校验：确认追加生效（防粘行导致 Kconfig 忽略）
+          grep -q '^CONFIG_PACKAGE_kmod-button-hotplug=y' "$CFG" \
+            || { echo "ERROR: kmod-button-hotplug append failed (missing newline?)"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-input-adc-keys=y' "$CFG" \
+            || { echo "ERROR: kmod-input-adc-keys append failed (missing newline?)"; exit 1; }
 
           echo "===== [2/3] patch $DIY (branch / kernel version) ====="
           sed -i 's|openwrt-25\.12|openwrt-main|g' "$DIY"
@@ -461,7 +473,7 @@ jobs:
           ccache --zero-stats
           ccache -p 2>/dev/null | grep -E 'max_size|compression|hash_dir|sloppiness' || true
 
-      # ===== 核心修复 1（本版同步 6.12）：ccache 配置前移，defconfig 之后只读检查，不再改 .config =====
+      # ===== 核心修复：ccache 前移，defconfig 之后只读检查，不改 .config =====
       - name: Prepare build configuration
         run: |
           cd /workdir/openwrt
@@ -624,7 +636,7 @@ jobs:
           [ "$PUSHED" = "true" ] || echo "::warning::base cache push failed"
           docker rmi "$BASE_TAG" -f 2>/dev/null || true
 
-      # ===== 核心修复 2（本版同步 6.12）：智能扫描 + 强制编译 r8125/r8168 =====
+      # ===== 核心修复：智能扫描 + 强制编译 r8125/r8168；删掉 install 段（产物已在 staging root）=====
       - name: Compile kernel and kernel modules
         run: |
           cd /workdir/openwrt
@@ -739,21 +751,10 @@ jobs:
             fi
           done
 
-          if [ -n "$KMOD_ENABLED_DIRS" ]; then
-            echo "===== install enabled kmod packages ====="
-            for d in $KMOD_ENABLED_DIRS; do
-              : > /tmp/kmod_one_install.log
-              timeout 10m make "$d/install" -j1 >> /tmp/kmod_one_install.log 2>&1
-              rc=$?
-              if [ $rc -ne 0 ]; then
-                echo "::warning::install failed: $d (rc=$rc)"
-                echo "  last 20 lines:"
-                tail -20 /tmp/kmod_one_install.log || true
-              else
-                echo "  ✓ $d installed"
-              fi
-            done
-          fi
+          echo "===== kmod install 跳过（产物已在 staging root）====="
+          for d in $KMOD_ENABLED_DIRS; do
+            echo "  (skip) $d — .ko 已由 compile 阶段 KernelPackage 落盘 staging root"
+          done
 
           echo "===== install kernel/modules to staging/build ====="
           make target/linux/install -j1 > /tmp/kernel_install.log 2>&1 || true
@@ -838,7 +839,7 @@ jobs:
           docker rmi "$TARGET_TAG" -f 2>/dev/null || true
           docker builder prune -a -f 2>/dev/null || true
 
-      # ===== 核心修复 3（本版同步 6.12）：build_dir root 优先 + out-of-tree fallback + depmod 优先 OpenWrt host + 内容校验 =====
+      # ===== 核心修复：build_dir root 优先 + out-of-tree fallback + depmod 优先 OpenWrt host + 内容校验 =====
       - name: Package kernel upgrade files
         id: package
         run: |
@@ -1032,7 +1033,6 @@ jobs:
               cp "$ko" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/kernel/$rel"
             done
 
-            # 顺便兜底拷贝 modules.order（若 build_dir 有）
             MO=$(find "$PWD"/build_dir/target-*/linux-*/linux-*/ -maxdepth 1 -name "modules.order" 2>/dev/null | head -1)
             [ -n "$MO" ] && cp "$MO" "$OUT/modules/lib/modules/${KERNEL_RELEASE}/" 2>/dev/null || true
 
@@ -1048,7 +1048,6 @@ jobs:
               echo "modules.dep missing, running depmod..."
 
               DEPMOD=""
-              # 优先 OpenWrt host depmod（与 modules.builtin 短名格式兼容）
               for cand in \
                 "$PWD/staging_dir/host/bin/depmod" \
                 "$PWD/staging_dir/host/sbin/depmod" \
@@ -1064,7 +1063,6 @@ jobs:
                 echo "::warning::depmod not found"
               else
                 echo "  using depmod: $DEPMOD"
-                # 系统 depmod 与 OpenWrt short-name modules.builtin 不兼容的报错为无害，过滤之
                 "$DEPMOD" -a -b "$OUT/modules" "${KERNEL_RELEASE}" 2>&1 \
                   | grep -vE 'Invalid modules\.builtin line|could not open modules\.order' \
                   | head -30 || true
