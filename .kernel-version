@@ -1,7 +1,7 @@
-30d3e1c2470a7282f37b96fdd4354314dda69aa3
+94b72fc8c82055b5cf1a9c072591ed53a15d4f59
 
-# 上游更新日志（UTC 2026-09-14）
+# 上游更新日志（UTC 2026-12-22）
 
-Bluetooth: hci_aic: Add module ready check to setup
+ARM64: dts: rockchip: Enable ddc-i2c-rxfilter for FC1X
 
 Signed-off-by: Jensen Huang <jensenhuang@friendlyarm.com>
